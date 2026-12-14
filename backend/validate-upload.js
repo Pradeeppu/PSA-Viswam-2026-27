@@ -1,0 +1,137 @@
+// Checks the rows of an uploaded Excel sheet and works out which columns are what.
+//
+// Column names are matched loosely: case, spaces, underscores and dots are ignored,
+// so "ROLL NO", "Roll No." and "roll_no" are the same column.
+
+const MAX_ROWS = 5000;
+const MAX_ERRORS_SHOWN = 20;
+
+const normalize = (key) => String(key).trim().toLowerCase().replace(/[\s_.\-]+/g, ' ').trim();
+
+// Spellings accepted for each identity column (already normalized)
+const COLUMN_ALIASES = {
+    name: ['student name', 'name', 'student', 'name of the student', 'student full name'],
+    class: ['class', 'grade', 'std', 'standard', 'class section', 'class/section'],
+    roll: ['roll number', 'roll no', 'roll', 'rollno', 'roll num'],
+    school: ['school id', 'school code', 'schoolid']
+};
+
+// Other non-score columns that must never be averaged as subjects
+const OTHER_NON_SUBJECT = ['s no', 'sl no', 'sno', 'serial no', 'serial number', 'id', 'student id',
+    'admission no', 'admission number', 'section', 'gender', 'dob', 'date of birth', 'remarks'];
+
+const NON_SUBJECT = new Set([...Object.values(COLUMN_ALIASES).flat(), ...OTHER_NON_SUBJECT]);
+
+// The row some templates put under the header, where ROLL NO says "Question ID"
+const isMetadataRow = (row, rollKey) => rollKey && String(row[rollKey] ?? '').trim().toLowerCase() === 'question id';
+
+function findColumn(headers, kind) {
+    const wanted = COLUMN_ALIASES[kind];
+    return headers.find(h => wanted.includes(normalize(h))) || null;
+}
+
+const isBlank = (v) => v === undefined || v === null || String(v).trim() === '';
+const isNumeric = (v) => !isBlank(v) && !isNaN(Number(String(v).trim()));
+
+/**
+ * Columns that hold scores: not an identity/admin column, and numeric for at least one student.
+ * Used by the report so roll numbers or class numbers are never averaged as marks.
+ */
+function subjectColumns(rows) {
+    const headers = [...new Set(rows.flatMap(r => Object.keys(r)))];
+    return headers.filter(h => !NON_SUBJECT.has(normalize(h)) && rows.some(r => isNumeric(r[h])));
+}
+
+/**
+ * @param {object[]} rawRows rows from xlsx.utils.sheet_to_json (header row = Excel row 1)
+ * @param {string} schoolId the school this upload is for
+ * @returns {{ errors: string[], warnings: string[], students: object[] }}
+ */
+function validateRows(rawRows, schoolId) {
+    const errors = [];
+    const warnings = [];
+
+    const headers = [...new Set(rawRows.flatMap(r => Object.keys(r)))];
+    const cols = {
+        name: findColumn(headers, 'name'),
+        class: findColumn(headers, 'class'),
+        roll: findColumn(headers, 'roll'),
+        school: findColumn(headers, 'school')
+    };
+
+    // Keep the Excel row number (header is row 1) for error messages
+    const rows = rawRows
+        .map((row, i) => ({ row, excelRow: (row.__rowNum__ ?? i + 1) + 1 }))
+        .filter(({ row }) => !isMetadataRow(row, cols.roll));
+
+    if (rows.length === 0) {
+        return { errors: ['The file has no student rows.'], warnings, students: [] };
+    }
+    if (rows.length > MAX_ROWS) {
+        return { errors: [`The file has ${rows.length} rows; the limit is ${MAX_ROWS}. Please split it into smaller files.`], warnings, students: [] };
+    }
+    if (!cols.name && !cols.roll) {
+        return {
+            errors: [`Could not find a student name or roll number column. Use a column called "student_name" or "roll_number" (found: ${headers.slice(0, 10).join(', ') || 'no columns'}).`],
+            warnings,
+            students: []
+        };
+    }
+    if (!cols.name) warnings.push('No student name column found; students will be identified by roll number only.');
+    if (!cols.roll) warnings.push('No roll number column found; duplicate students cannot be detected.');
+
+    const seenRoll = new Map();
+    for (const { row, excelRow } of rows) {
+        const name = cols.name ? row[cols.name] : '';
+        const roll = cols.roll ? row[cols.roll] : '';
+        const cls = cols.class ? row[cols.class] : '';
+
+        if (isBlank(name) && isBlank(roll)) {
+            errors.push(`Row ${excelRow}: has neither a student name nor a roll number.`);
+        }
+        if (cols.school && !isBlank(row[cols.school]) && String(row[cols.school]).trim() !== schoolId) {
+            errors.push(`Row ${excelRow}: says school "${String(row[cols.school]).trim()}" but this upload is for ${schoolId}.`);
+        }
+        if (!isBlank(roll)) {
+            const key = `${String(cls).trim().toLowerCase()}|${String(roll).trim().toLowerCase()}`;
+            if (seenRoll.has(key)) {
+                const classText = isBlank(cls) ? '' : ` in class ${String(cls).trim()}`;
+                errors.push(`Row ${excelRow}: roll number ${String(roll).trim()}${classText} already appears in row ${seenRoll.get(key)}.`);
+            } else {
+                seenRoll.set(key, excelRow);
+            }
+        }
+    }
+
+    const subjects = subjectColumns(rows.map(r => r.row));
+    if (subjects.length === 0) {
+        warnings.push('No columns with numeric scores were found, so the report summary will be empty.');
+    }
+    for (const col of subjects) {
+        const negative = rows.find(({ row }) => isNumeric(row[col]) && Number(row[col]) < 0);
+        if (negative) errors.push(`Row ${negative.excelRow}: "${col}" has a negative score (${negative.row[col]}).`);
+    }
+
+    if (errors.length > MAX_ERRORS_SHOWN) {
+        const more = errors.length - MAX_ERRORS_SHOWN;
+        errors.splice(MAX_ERRORS_SHOWN, errors.length, `...and ${more} more problem${more === 1 ? '' : 's'}.`);
+    }
+
+    const students = rows.map(({ row }) => ({
+        student_name: cols.name ? String(row[cols.name] ?? '').trim() : '',
+        class: cols.class ? String(row[cols.class] ?? '').trim() : '',
+        roll_number: cols.roll ? String(row[cols.roll] ?? '').trim() : '',
+        response_data: row
+    }));
+
+    return { errors, warnings, students };
+}
+
+// Name / class / roll / school columns, which the report shows separately at the top of each student page
+function identityColumns(rows) {
+    const headers = [...new Set(rows.flatMap(r => Object.keys(r)))];
+    const identity = new Set([...COLUMN_ALIASES.name, ...COLUMN_ALIASES.class, ...COLUMN_ALIASES.roll, ...COLUMN_ALIASES.school]);
+    return headers.filter(h => identity.has(normalize(h)));
+}
+
+module.exports = { validateRows, subjectColumns, identityColumns, normalize, NON_SUBJECT };

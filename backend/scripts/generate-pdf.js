@@ -7,6 +7,36 @@ function internalBaseUrl() {
     return process.env.INTERNAL_BASE_URL || `http://127.0.0.1:${process.env.PORT || 3000}`;
 }
 
+// One Chrome is started on first use and shared by all PDF jobs (each gets its own tab).
+// Starting and stopping Chrome per report made every approval take ~20 seconds on Windows.
+let browserPromise = null;
+
+function getBrowser() {
+    if (!browserPromise) {
+        // Chrome's sandbox stays on unless explicitly turned off (only needed in some Linux containers run as root).
+        const args = process.env.PUPPETEER_NO_SANDBOX === 'true' ? ['--no-sandbox', '--disable-setuid-sandbox'] : [];
+        browserPromise = puppeteer.launch({ headless: true, args }).then((browser) => {
+            browser.on('disconnected', () => { browserPromise = null; });
+            return browser;
+        }).catch((error) => {
+            browserPromise = null;
+            throw error;
+        });
+    }
+    return browserPromise;
+}
+
+async function closeBrowser() {
+    if (!browserPromise) return;
+    const pending = browserPromise;
+    browserPromise = null;
+    try {
+        await (await pending).close();
+    } catch {
+        // already gone
+    }
+}
+
 /**
  * Renders the report page for one upload and saves it as a PDF.
  * @param {number|string} uploadId
@@ -16,12 +46,9 @@ function internalBaseUrl() {
 async function generatePDF(uploadId, outputPath, renderToken) {
     if (!renderToken) throw new Error('generatePDF needs a render token');
 
-    // Chrome's sandbox stays on unless explicitly turned off (only needed in some Linux containers run as root).
-    const args = process.env.PUPPETEER_NO_SANDBOX === 'true' ? ['--no-sandbox', '--disable-setuid-sandbox'] : [];
-    const browser = await puppeteer.launch({ headless: true, args });
-
+    const browser = await getBrowser();
+    const page = await browser.newPage();
     try {
-        const page = await browser.newPage();
         const base = internalBaseUrl();
         const origin = new URL(base).origin;
 
@@ -39,34 +66,32 @@ async function generatePDF(uploadId, outputPath, renderToken) {
 
         // Applies to the report-data fetch the page makes. The token is not put in the URL.
         await page.setExtraHTTPHeaders({ Authorization: `Bearer ${renderToken}` });
-
-        await page.setViewport({
-            width: 794, // ~210mm at 96dpi
-            height: 1123, // ~297mm at 96dpi
-            deviceScaleFactor: 2
-        });
+        await page.setViewport({ width: 794, height: 1123, deviceScaleFactor: 2 }); // A4 at 96dpi
 
         const reportUrl = `${base}/report-template/report.html?id=${encodeURIComponent(uploadId)}`;
-        console.log(`Rendering PDF from: ${reportUrl}`);
         await page.goto(reportUrl, { waitUntil: 'networkidle0', timeout: 60000 });
 
-        // Give charts/fonts a moment to finish
-        await new Promise(r => setTimeout(r, 1000));
+        // report.js sets data-ready="true" (or "error") on <body> when it has finished
+        await page.waitForSelector('body[data-ready]', { timeout: 30000 });
+        const state = await page.$eval('body', b => ({ ready: b.dataset.ready, error: b.dataset.error || '' }));
+        if (state.ready !== 'true') {
+            throw new Error(`Report page failed to render: ${state.error || 'unknown error'}`);
+        }
 
+        // Write to a temporary file first so a half-written PDF is never served
+        const tmpPath = `${outputPath}.tmp`;
         await page.pdf({
-            path: outputPath,
+            path: tmpPath,
             format: 'A4',
             printBackground: true,
             margin: { top: '0mm', right: '0mm', bottom: '0mm', left: '0mm' }
         });
+        fs.renameSync(tmpPath, outputPath);
 
-        console.log(`✅ PDF successfully generated at: ${outputPath}`);
+        console.log(`✅ PDF generated: ${outputPath}`);
         return true;
-    } catch (error) {
-        console.error('❌ Error generating PDF:', error.message);
-        throw error;
     } finally {
-        await browser.close();
+        await page.close().catch(() => {});
     }
 }
 
@@ -82,8 +107,12 @@ if (require.main === module) {
     const outputPath = path.resolve(out);
     fs.mkdirSync(path.dirname(outputPath), { recursive: true });
     generatePDF(uploadId, outputPath, issueRenderToken(uploadId))
-        .then(() => process.exit(0))
-        .catch(() => process.exit(1));
+        .then(() => closeBrowser().then(() => process.exit(0)))
+        .catch((error) => {
+            console.error('❌ Error generating PDF:', error.message);
+            closeBrowser().then(() => process.exit(1));
+        });
 }
 
 module.exports = generatePDF;
+module.exports.closeBrowser = closeBrowser;

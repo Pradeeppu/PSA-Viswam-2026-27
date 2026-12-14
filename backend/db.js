@@ -4,23 +4,51 @@ const path = require('path');
 require('dotenv').config();
 
 let dbInstance = null;
+let initPromise = null;
 
-// Initialize database
+// ============================================
+// Write serialisation
+// ============================================
+// The app uses one SQLite connection. A transaction on it would silently pick up
+// statements from other requests running at the same time, so every write and every
+// transaction goes through this queue, one after another. Reads are not queued.
+let writeQueue = Promise.resolve();
+
+function withWriteLock(fn) {
+    const run = writeQueue.then(fn, fn);
+    writeQueue = run.catch(() => {});
+    return run;
+}
+
+// ============================================
+// Setup
+// ============================================
+
+// Adds columns introduced after the first release, so existing databases keep working.
+async function migrate(conn) {
+    const columns = (await conn.all('PRAGMA table_info(uploads)')).map(c => c.name);
+    const add = async (name, type) => {
+        if (!columns.includes(name)) await conn.exec(`ALTER TABLE uploads ADD COLUMN ${name} ${type}`);
+    };
+    // NOT_SENT | SENT | FAILED | SKIPPED (n8n not configured)
+    await add('email_status', "TEXT DEFAULT 'NOT_SENT'");
+    await add('email_error', 'TEXT');
+    await add('email_attempted_at', 'DATETIME');
+}
+
 async function initDatabase() {
     try {
-        const dbPath = path.resolve(__dirname, 'database.sqlite');
-        dbInstance = await open({
-            filename: dbPath,
-            driver: sqlite3.Database
-        });
-
-        console.log('✅ SQLite Database connected successfully');
+        const dbPath = process.env.DB_PATH
+            ? path.resolve(process.env.DB_PATH)
+            : path.resolve(__dirname, 'database.sqlite');
+        const conn = await open({ filename: dbPath, driver: sqlite3.Database });
 
         // SQLite ignores FOREIGN KEY / ON DELETE CASCADE unless this is switched on per connection
-        await dbInstance.exec('PRAGMA foreign_keys = ON;');
+        await conn.exec('PRAGMA foreign_keys = ON;');
+        // Wait instead of failing if the file is briefly locked (e.g. by the create-user script)
+        await conn.exec('PRAGMA busy_timeout = 5000;');
 
-        // Create tables if they don't exist
-        await dbInstance.exec(`
+        await conn.exec(`
             CREATE TABLE IF NOT EXISTS schools (
                 school_id TEXT PRIMARY KEY,
                 school_name TEXT NOT NULL,
@@ -60,6 +88,9 @@ async function initDatabase() {
                 FOREIGN KEY (school_id) REFERENCES schools(school_id) ON DELETE CASCADE
             );
 
+            CREATE INDEX IF NOT EXISTS idx_students_upload ON students(upload_id);
+            CREATE INDEX IF NOT EXISTS idx_uploads_school ON uploads(school_id);
+
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 username TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -71,12 +102,13 @@ async function initDatabase() {
                 CHECK ((role = 'school' AND school_id IS NOT NULL) OR (role = 'admin' AND school_id IS NULL))
             );
         `);
+        await migrate(conn);
 
         // Seed sample data if schools table is empty.
         // Emails use example.org (reserved, never delivered) so test approvals cannot email real people.
-        const schoolsCount = await dbInstance.get('SELECT COUNT(*) as count FROM schools');
+        const schoolsCount = await conn.get('SELECT COUNT(*) as count FROM schools');
         if (schoolsCount.count === 0) {
-            await dbInstance.exec(`
+            await conn.exec(`
                 INSERT INTO schools (school_id, school_name, principal_email, district, address, phone) VALUES
                 ('SCH001', 'Green Valley High School', 'principal.sch001@example.org', 'North District', '123 Education Lane', '+91-9876543210'),
                 ('SCH002', 'Sunrise Academy', 'principal.sch002@example.org', 'South District', '456 Learning Street', '+91-9876543211'),
@@ -85,6 +117,8 @@ async function initDatabase() {
             console.log('🌱 Sample schools data seeded');
         }
 
+        dbInstance = conn;
+        console.log('✅ SQLite Database connected successfully');
         return true;
     } catch (error) {
         console.error('❌ Database initialization failed:', error.message);
@@ -92,123 +126,160 @@ async function initDatabase() {
     }
 }
 
-// Database helper functions
-const db = {
-    // Execute query
-    async query(sql, params = []) {
-        if (!dbInstance) await initDatabase();
+// Opens the database once, however many requests ask at the same time
+function ready() {
+    if (dbInstance) return Promise.resolve(true);
+    if (!initPromise) initPromise = initDatabase().finally(() => { initPromise = null; });
+    return initPromise;
+}
 
-        // Normalize params to array if it's not
-        if (params === undefined) params = [];
+async function connection() {
+    if (!(await ready())) throw new Error('Database is not available');
+    return dbInstance;
+}
 
+// Runs fn(tx) inside one transaction; everything is rolled back if it throws.
+// tx.run / tx.get / tx.all must be used inside fn (not db.query, which would wait on the lock).
+async function transaction(fn) {
+    const conn = await connection();
+    return withWriteLock(async () => {
+        await conn.exec('BEGIN IMMEDIATE');
         try {
-            if (sql.trim().toUpperCase().startsWith('SELECT')) {
-                return await dbInstance.all(sql, params);
-            } else {
-                const result = await dbInstance.run(sql, params);
-                // Return result object that mimics mysql2 result format where needed
-                return {
-                    insertId: result.lastID,
-                    affectedRows: result.changes,
-                    lastID: result.lastID,
-                    changes: result.changes
-                };
-            }
+            const result = await fn({
+                run: (sql, params = []) => conn.run(sql, params),
+                get: (sql, params = []) => conn.get(sql, params),
+                all: (sql, params = []) => conn.all(sql, params),
+                prepare: (sql) => conn.prepare(sql)
+            });
+            await conn.exec('COMMIT');
+            return result;
         } catch (error) {
-            console.error('Database query error:', error);
+            await conn.exec('ROLLBACK').catch(() => {});
+            throw error;
+        }
+    });
+}
+
+// ============================================
+// Queries
+// ============================================
+
+const db = {
+    async query(sql, params = []) {
+        const conn = await connection();
+        try {
+            const verb = sql.trim().slice(0, 6).toUpperCase();
+            if (verb === 'SELECT' || verb.startsWith('PRAGMA')) {
+                return await conn.all(sql, params);
+            }
+            const result = await withWriteLock(() => conn.run(sql, params));
+            return {
+                insertId: result.lastID,
+                affectedRows: result.changes,
+                lastID: result.lastID,
+                changes: result.changes
+            };
+        } catch (error) {
+            console.error('Database query error:', error.message);
             throw error;
         }
     },
 
-    // Get school by ID
-    async getSchool(schoolId) {
-        const sql = 'SELECT * FROM schools WHERE school_id = ?';
-        const rows = await this.query(sql, [schoolId]);
-        return rows[0];
-    },
-
-    // Create upload record
-    async createUpload(data) {
-        const sql = `
-            INSERT INTO uploads (school_id, file_name, file_path, uploaded_by, total_students, status)
-            VALUES (?, ?, ?, ?, ?, 'PENDING')
-        `;
-        const result = await this.query(sql, [
-            data.school_id,
-            data.file_name,
-            data.file_path,
-            data.uploaded_by || 'system',
-            data.total_students || 0
-        ]);
-        return result.insertId;
-    },
-
-    // Insert student data
-    async insertStudents(students) {
-        if (!students || students.length === 0) return;
-
-        const sql = `
-            INSERT INTO students (upload_id, school_id, student_name, class, roll_number, response_data)
-            VALUES (?, ?, ?, ?, ?, ?)
-        `;
-
-        for (const student of students) {
-            await this.query(sql, [
-                student.upload_id,
-                student.school_id,
-                student.student_name,
-                student.class,
-                student.roll_number,
-                JSON.stringify(student.response_data)
-            ]);
-        }
-    },
-
-    // Get all uploads, or only one school's when schoolId is given
-    async getAllUploads(schoolId = null) {
-        const where = schoolId ? 'WHERE u.school_id = ?' : '';
-        const sql = `
-            SELECT u.*, s.school_name, s.principal_email
-            FROM uploads u
-            LEFT JOIN schools s ON u.school_id = s.school_id
-            ${where}
-            ORDER BY u.uploaded_at DESC
-        `;
-        return await this.query(sql, schoolId ? [schoolId] : []);
-    },
-
-    // Get upload by ID
-    async getUpload(uploadId) {
-        const sql = `
-            SELECT u.*, s.school_name, s.principal_email, s.district
-            FROM uploads u
-            LEFT JOIN schools s ON u.school_id = s.school_id
-            WHERE u.upload_id = ?
-        `;
-        const rows = await this.query(sql, [uploadId]);
-        return rows[0];
-    },
-
-    // Move an upload from one status to another. Only succeeds if it is currently in `fromStatus`,
-    // so two requests can't both approve it and a REJECTED upload can't later be approved.
-    // Returns true if the status changed.
-    async transitionUploadStatus(uploadId, fromStatus, toStatus, reviewedBy) {
-        const sql = `
-            UPDATE uploads
-            SET status = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP
-            WHERE upload_id = ? AND status = ?
-        `;
-        const result = await this.query(sql, [toStatus, reviewedBy, uploadId, fromStatus]);
-        return result.changes === 1;
-    },
-
     // ---------- Schools ----------
+
+    async getSchool(schoolId) {
+        const rows = await this.query('SELECT * FROM schools WHERE school_id = ?', [schoolId]);
+        return rows[0];
+    },
 
     async getSchools(schoolId = null) {
         if (schoolId) {
             return await this.query('SELECT school_id, school_name, district FROM schools WHERE school_id = ?', [schoolId]);
         }
         return await this.query('SELECT school_id, school_name, district FROM schools ORDER BY school_name');
+    },
+
+    // ---------- Uploads ----------
+
+    // Saves an upload and all its students in one transaction: either all of it is stored or none.
+    async createUploadWithStudents(upload, students) {
+        return transaction(async (tx) => {
+            const result = await tx.run(
+                `INSERT INTO uploads (school_id, file_name, file_path, uploaded_by, total_students, status)
+                 VALUES (?, ?, ?, ?, ?, 'PENDING')`,
+                [upload.school_id, upload.file_name, upload.file_path, upload.uploaded_by, students.length]
+            );
+            const uploadId = result.lastID;
+            const stmt = await tx.prepare(
+                `INSERT INTO students (upload_id, school_id, student_name, class, roll_number, response_data)
+                 VALUES (?, ?, ?, ?, ?, ?)`
+            );
+            try {
+                for (const s of students) {
+                    await stmt.run([uploadId, upload.school_id, s.student_name, s.class, s.roll_number, JSON.stringify(s.response_data)]);
+                }
+            } finally {
+                await stmt.finalize();
+            }
+            return uploadId;
+        });
+    },
+
+    // All uploads, or only one school's when schoolId is given
+    async getAllUploads(schoolId = null) {
+        const where = schoolId ? 'WHERE u.school_id = ?' : '';
+        return await this.query(`
+            SELECT u.*, s.school_name, s.principal_email
+            FROM uploads u
+            LEFT JOIN schools s ON u.school_id = s.school_id
+            ${where}
+            ORDER BY u.uploaded_at DESC, u.upload_id DESC
+        `, schoolId ? [schoolId] : []);
+    },
+
+    async getUpload(uploadId) {
+        const rows = await this.query(`
+            SELECT u.*, s.school_name, s.principal_email, s.district
+            FROM uploads u
+            LEFT JOIN schools s ON u.school_id = s.school_id
+            WHERE u.upload_id = ?
+        `, [uploadId]);
+        return rows[0];
+    },
+
+    // Move an upload from one status to another. Only succeeds if it is currently in `fromStatus`,
+    // so two requests can't both approve it and a REJECTED upload can't later be approved.
+    // Returns true if the status changed.
+    async transitionUploadStatus(uploadId, fromStatus, toStatus, reviewedBy, notes = undefined) {
+        const setNotes = notes !== undefined ? ', notes = ?' : '';
+        const params = [toStatus, reviewedBy, ...(notes !== undefined ? [notes] : []), uploadId, fromStatus];
+        const result = await this.query(`
+            UPDATE uploads
+            SET status = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP${setNotes}
+            WHERE upload_id = ? AND status = ?
+        `, params);
+        return result.changes === 1;
+    },
+
+    // Records whether the principal's email could be handed to n8n
+    async setEmailStatus(uploadId, status, error = null) {
+        return await this.query(
+            'UPDATE uploads SET email_status = ?, email_error = ?, email_attempted_at = CURRENT_TIMESTAMP WHERE upload_id = ?',
+            [status, error, uploadId]
+        );
+    },
+
+    async getStudentsByUpload(uploadId) {
+        return await this.query('SELECT * FROM students WHERE upload_id = ? ORDER BY student_id', [uploadId]);
+    },
+
+    async getStudentsBySchool(schoolId) {
+        return await this.query('SELECT * FROM students WHERE school_id = ? ORDER BY created_at DESC', [schoolId]);
+    },
+
+    // Students are deleted with it (ON DELETE CASCADE)
+    async deleteUpload(uploadId) {
+        return await this.query('DELETE FROM uploads WHERE upload_id = ?', [uploadId]);
     },
 
     // ---------- Users ----------
@@ -233,25 +304,15 @@ const db = {
 
     async listUsers() {
         return await this.query('SELECT user_id, username, role, school_id, created_at FROM users ORDER BY role, username');
-    },
-
-    // Get students by upload ID
-    async getStudentsByUpload(uploadId) {
-        const sql = 'SELECT * FROM students WHERE upload_id = ?';
-        return await this.query(sql, [uploadId]);
-    },
-
-    // Get students by school ID
-    async getStudentsBySchool(schoolId) {
-        const sql = 'SELECT * FROM students WHERE school_id = ? ORDER BY created_at DESC';
-        return await this.query(sql, [schoolId]);
-    },
-
-    // Delete upload record (students will be deleted by ON DELETE CASCADE)
-    async deleteUpload(uploadId) {
-        const sql = 'DELETE FROM uploads WHERE upload_id = ?';
-        return await this.query(sql, [uploadId]);
     }
 };
 
-module.exports = { db, testConnection: initDatabase };
+// Closes the connection (used by tests and scripts; the server keeps it open)
+async function closeDatabase() {
+    if (!dbInstance) return;
+    const conn = dbInstance;
+    dbInstance = null;
+    await withWriteLock(() => conn.close());
+}
+
+module.exports = { db, testConnection: ready, transaction, closeDatabase };

@@ -45,6 +45,10 @@
             {
               "name": "callback_token",
               "value": "={{ $json.body.callback_token }}"
+            },
+            {
+              "name": "callback_url",
+              "value": "={{ $json.body.callback_url }}"
             }
           ]
         },
@@ -62,7 +66,14 @@
     {
       "parameters": {
         "url": "={{ $('Extract_Data').item.json.pdf_url }}",
-        "options": {}
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file",
+              "outputPropertyName": "data"
+            }
+          }
+        }
       },
       "id": "102b5a15-17b3-41b2-9552-9dd749958b8e",
       "name": "Download_PDF",
@@ -78,8 +89,20 @@
     },
     {
       "parameters": {
-        "subject": "📊 Student Performance Report - {{ $('Extract_Data').item.json.school_name }}",
-        "options": {}
+        "sendTo": "={{ $('Extract_Data').item.json.principal_email }}",
+        "subject": "=📊 Student Performance Report - {{ $('Extract_Data').item.json.school_name }}",
+        "emailType": "html",
+        "message": "=<p>Dear Principal,</p><p>The student performance report for <b>{{ $('Extract_Data').item.json.school_name }}</b> is attached.</p><p>You can also download it here (link valid for 7 days): <a href=\"{{ $('Extract_Data').item.json.pdf_url }}\">{{ $('Extract_Data').item.json.pdf_name }}</a></p><p>Regards,<br>NSF Reports</p>",
+        "options": {
+          "attachmentsUi": {
+            "attachmentsBinary": [
+              {
+                "property": "data"
+              }
+            ]
+          },
+          "appendAttribution": false
+        }
       },
       "id": "12e53e49-9174-41aa-a3b7-406103819573",
       "name": "Email_Principal",
@@ -97,7 +120,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "http://localhost:3000/api/complete-upload",
+        "url": "={{ $('Extract_Data').item.json.callback_url }}",
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify({ upload_id: Number($('Extract_Data').item.json.upload_id), callback_token: $('Extract_Data').item.json.callback_token }) }}",

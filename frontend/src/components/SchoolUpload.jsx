@@ -1,5 +1,8 @@
 import { useState, useEffect } from 'react';
-import api from '../lib/api';
+import api, { errorMessage } from '../lib/api';
+import Alert from './Alert';
+
+const isExcelName = (name) => /\.(xlsx|xls)$/i.test(name || '');
 
 function SchoolUpload({ user }) {
     const isAdmin = user?.role === 'admin';
@@ -61,20 +64,19 @@ function SchoolUpload({ user }) {
         e.preventDefault();
         setDragOver(false);
 
-        const droppedFile = e.dataTransfer.files[0];
-        if (droppedFile && (droppedFile.name.endsWith('.xlsx') || droppedFile.name.endsWith('.xls'))) {
-            setFile(droppedFile);
-            setMessage(null);
-        } else {
-            setMessage({ type: 'error', text: 'Please upload only Excel files (.xlsx or .xls)' });
-        }
+        chooseFile(e.dataTransfer.files[0]);
     };
 
-    const handleFileChange = (e) => {
-        const selectedFile = e.target.files[0];
-        if (selectedFile) {
+    const handleFileChange = (e) => chooseFile(e.target.files[0]);
+
+    const chooseFile = (selectedFile) => {
+        if (!selectedFile) return;
+        if (isExcelName(selectedFile.name)) {
             setFile(selectedFile);
             setMessage(null);
+        } else {
+            setFile(null);
+            setMessage({ type: 'error', text: 'Please upload only Excel files (.xlsx or .xls)' });
         }
     };
 
@@ -100,9 +102,12 @@ function SchoolUpload({ user }) {
         try {
             const response = await api.post('/upload', formData);
 
+            const warnings = response.data.warnings || [];
             setMessage({
-                type: 'success',
-                text: `✅ File uploaded successfully! ${response.data.total_students} students processed. Status: ${response.data.status}`
+                type: warnings.length ? 'warning' : 'success',
+                text: `✅ File uploaded successfully! ${response.data.total_students} students processed. Status: ${response.data.status}` +
+                    (warnings.length ? '. Please check:' : ''),
+                details: warnings
             });
 
             setFile(null);
@@ -113,10 +118,7 @@ function SchoolUpload({ user }) {
             if (fileInput) fileInput.value = '';
 
         } catch (error) {
-            setMessage({
-                type: 'error',
-                text: error.response?.data?.error || 'Upload failed. Please try again.'
-            });
+            setMessage({ type: 'error', ...errorMessage(error, 'Upload failed. Please try again.') });
         } finally {
             setUploading(false);
         }
@@ -140,11 +142,7 @@ function SchoolUpload({ user }) {
                     <p>Upload your school's student response data in Excel format</p>
                 </div>
 
-                {message && (
-                    <div className={`alert alert-${message.type}`}>
-                        {message.text}
-                    </div>
-                )}
+                <Alert message={message} />
 
                 <div className="form-group">
                     {isAdmin ? (
@@ -240,6 +238,7 @@ function SchoolUpload({ user }) {
                                     <th>Students</th>
                                     <th>Status</th>
                                     <th>Uploaded At</th>
+                                    <th>Admin Note</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -254,6 +253,9 @@ function SchoolUpload({ user }) {
                                             </span>
                                         </td>
                                         <td>{new Date(upload.uploaded_at).toLocaleString()}</td>
+                                        <td style={{ color: 'var(--text-secondary)' }}>
+                                            {upload.notes || (upload.status === 'REJECTED' ? 'No reason given' : '')}
+                                        </td>
                                     </tr>
                                 ))}
                             </tbody>
@@ -266,7 +268,8 @@ function SchoolUpload({ user }) {
                 <h3>ℹ️ Instructions</h3>
                 <ol style={{ paddingLeft: '1.5rem', color: 'var(--text-secondary)' }}>
                     <li>Upload Excel file with student response data</li>
-                    <li>Ensure the file includes: student_name, class, roll_number, and response columns</li>
+                    <li>Ensure the file includes: student_name, class, roll_number, and one column per question or subject with numeric scores</li>
+                    <li>Each roll number may appear only once per class; files with problems are rejected with a list of rows to fix</li>
                     <li>Wait for NSF Admin approval</li>
                     <li>Principal will receive automated report via email once approved</li>
                 </ol>

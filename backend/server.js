@@ -14,13 +14,17 @@ const fs = require('fs');
 const { db, testConnection } = require('./db');
 const auth = require('./auth');
 const generatePDF = require('./scripts/generate-pdf');
+const { validateRows, subjectColumns, identityColumns } = require('./validate-upload');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
-const REPORTS_DIR = path.resolve(__dirname, 'n8n_files');
+// Where n8n reaches this server to mark an upload COMPLETED (defaults to the public address)
+const CALLBACK_BASE_URL = (process.env.N8N_CALLBACK_BASE_URL || PUBLIC_BASE_URL).replace(/\/+$/, '');
+const REPORTS_DIR = path.resolve(__dirname, process.env.REPORTS_DIR || 'n8n_files');
 const UPLOAD_DIR = path.resolve(__dirname, process.env.UPLOAD_DIR || 'uploads');
 const USERNAME_PATTERN = /^[A-Za-z0-9._-]{3,50}$/;
+const MAX_NOTES_LENGTH = 500;
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 fs.mkdirSync(REPORTS_DIR, { recursive: true });
@@ -44,7 +48,7 @@ app.use(auth.attachUser);
 app.use('/api/', rateLimit({ windowMs: 15 * 60 * 1000, limit: 1000, standardHeaders: true, legacyHeaders: false }));
 const loginLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
-    limit: 10,
+    limit: Number(process.env.LOGIN_RATE_LIMIT) || 10,
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Too many login attempts. Please wait 15 minutes and try again.' }
@@ -53,20 +57,15 @@ const loginLimiter = rateLimit({
 // Report page used by the PDF generator. Contains no data itself; data needs a token.
 app.use('/report-template', express.static(path.resolve(__dirname, 'report-template'), { index: false }));
 
-// Built report-card app, if present (static code only, no data)
-const reportCardDir = path.resolve(__dirname, '../report card/Viswam/dist');
-if (fs.existsSync(reportCardDir)) {
-    app.use('/report-card', express.static(reportCardDir));
-}
-
 // ============================================
 // Upload handling
 // ============================================
 
 class HttpError extends Error {
-    constructor(status, message) {
+    constructor(status, message, details = undefined) {
         super(message);
         this.status = status;
+        this.details = details;
     }
 }
 
@@ -128,11 +127,23 @@ function parseId(value) {
     return Number.isInteger(id) && id > 0 ? id : null;
 }
 
-// Upload as returned to the browser: no server file paths
+// SQLite stores CURRENT_TIMESTAMP as UTC "YYYY-MM-DD HH:MM:SS" with no zone, which browsers
+// read as local time (5.5 hours off in India). Send it as ISO with a Z instead.
+function toIsoUtc(value) {
+    if (!value || typeof value !== 'string') return value;
+    return /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value) ? `${value.replace(' ', 'T')}Z` : value;
+}
+
+// Upload as returned to the browser: no server file paths, timestamps in UTC
 function publicUpload(u) {
     if (!u) return u;
     const { file_path, ...rest } = u;
-    return rest;
+    return {
+        ...rest,
+        uploaded_at: toIsoUtc(rest.uploaded_at),
+        reviewed_at: toIsoUtc(rest.reviewed_at),
+        email_attempted_at: toIsoUtc(rest.email_attempted_at)
+    };
 }
 
 // Loads an upload the current request may see, or sends 401/404 and returns null.
@@ -152,21 +163,55 @@ async function loadAccessibleUpload(req, res, { allowRenderToken = false } = {})
     return upload;
 }
 
+// Calls an n8n webhook. Returns { status: 'SENT' | 'FAILED' | 'SKIPPED', error }.
+// n8n answers only after its workflow has finished, so SENT means the workflow ran.
 async function triggerN8nWebhook(webhookUrl, data) {
     if (!webhookUrl) {
-        console.log('⚠️  n8n webhook URL is missing. Skipping webhook call.');
-        return { success: true, skipped: true };
+        console.log('⚠️  n8n webhook URL is not configured. Skipping webhook call.');
+        return { status: 'SKIPPED', error: 'n8n webhook URL is not configured' };
     }
     try {
         const headers = { 'Content-Type': 'application/json' };
         if (process.env.N8N_WEBHOOK_SECRET) headers['X-Webhook-Secret'] = process.env.N8N_WEBHOOK_SECRET;
-        const response = await axios.post(webhookUrl, data, { headers, timeout: 15000 });
-        return response.data;
+        await axios.post(webhookUrl, data, { headers, timeout: 30000 });
+        return { status: 'SENT', error: null };
     } catch (error) {
-        console.error('n8n webhook error:', error.message);
-        return { success: false, error: error.message };
+        const detail = error.response ? `n8n answered HTTP ${error.response.status}` : error.code || error.message;
+        console.error('n8n webhook error:', detail);
+        return { status: 'FAILED', error: detail };
     }
 }
+
+// Makes sure the PDF exists, hands it to n8n to email the principal, and records the outcome.
+async function sendReportEmail(upload) {
+    const uploadId = upload.upload_id;
+    if (!fs.existsSync(reportPath(uploadId))) {
+        await generatePDF(uploadId, reportPath(uploadId), auth.issueRenderToken(uploadId));
+    }
+    const result = await triggerN8nWebhook(process.env.N8N_WEBHOOK_APPROVAL_TRIGGER, {
+        upload_id: uploadId,
+        school_id: upload.school_id,
+        school_name: upload.school_name,
+        principal_email: upload.principal_email,
+        district: upload.district,
+        total_students: upload.total_students,
+        file_name: upload.file_name,
+        approved_at: new Date().toISOString(),
+        // Signed, expiring link: works for this one PDF only
+        pdf_url: `${PUBLIC_BASE_URL}/generated-reports/report_${uploadId}.pdf?token=${auth.issueDownloadToken(uploadId)}`,
+        pdf_name: `Report_Card_${uploadId}.pdf`,
+        // n8n must POST { upload_id, callback_token } to callback_url when the email has gone
+        callback_url: `${CALLBACK_BASE_URL}/api/complete-upload`,
+        callback_token: auth.issueCallbackToken(uploadId)
+    });
+    await db.setEmailStatus(uploadId, result.status, result.error);
+    return result;
+}
+
+const emailWarning = (result) => result.status === 'SENT' ? null
+    : result.status === 'SKIPPED'
+        ? 'The report was not emailed: n8n is not configured on the server.'
+        : `The report could not be emailed to the principal (${result.error}). Use "Retry email" once n8n is reachable.`;
 
 // Wraps async handlers so errors reach the error handler below
 const handle = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
@@ -215,6 +260,7 @@ app.post('/api/complete-upload', handle(async (req, res) => {
     if (!changed) {
         return res.status(409).json({ error: 'Upload is not in APPROVED state' });
     }
+    await db.setEmailStatus(uploadId, 'SENT', null);
     res.json({ success: true, message: 'Upload status updated to COMPLETED' });
 }));
 
@@ -241,22 +287,27 @@ app.get('/api/report-data/:id', handle(async (req, res) => {
     const upload = await loadAccessibleUpload(req, res, { allowRenderToken: true });
     if (!upload) return;
 
-    const students = await db.getStudentsByUpload(upload.upload_id);
-    const parsedStudents = students.map(s => {
+    const students = (await db.getStudentsByUpload(upload.upload_id)).map(s => {
         try {
             return { ...s, response_data: typeof s.response_data === 'string' ? JSON.parse(s.response_data) : s.response_data };
         } catch {
-            return s;
+            return { ...s, response_data: {} };
         }
     });
+    const rows = students.map(s => s.response_data || {});
 
     res.json({
         success: true,
         school_name: upload.school_name,
         district: upload.district,
         total_students: upload.total_students,
-        report_date: new Date(upload.uploaded_at).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }),
-        students: parsedStudents
+        report_date: new Date(toIsoUtc(upload.uploaded_at)).toLocaleDateString('en-IN', {
+            day: '2-digit', month: 'short', year: 'numeric', timeZone: process.env.REPORT_TIMEZONE || 'Asia/Kolkata'
+        }),
+        // Only these columns are averaged; roll numbers, class, IDs etc. never are
+        subject_columns: subjectColumns(rows),
+        identity_columns: identityColumns(rows),
+        students
     });
 }));
 
@@ -277,7 +328,6 @@ app.get('/api/schools', auth.requireAuth, handle(async (req, res) => {
 // Upload an Excel file. School users always upload for their own school.
 app.post('/api/upload', auth.requireRole('admin', 'school'), upload.single('file'), handle(async (req, res) => {
     const filePath = req.file && req.file.path;
-    let uploadId = null;
     let succeeded = false;
 
     try {
@@ -291,44 +341,27 @@ app.post('/api/upload', auth.requireRole('admin', 'school'), upload.single('file
 
         if (!looksLikeExcel(filePath)) throw new HttpError(400, 'This is not a valid Excel file');
 
-        let studentsData = parseExcelFile(filePath);
-        // Drop metadata rows (e.g. where ROLL NO is "Question ID")
-        studentsData = studentsData.filter(row => {
-            const rollKey = Object.keys(row).find(k => k.toUpperCase() === 'ROLL NO');
-            return row[rollKey] !== 'Question ID';
-        });
-        if (studentsData.length === 0) throw new HttpError(400, 'Excel file is empty or invalid');
+        const { errors, warnings, students } = validateRows(parseExcelFile(filePath), schoolId);
+        if (errors.length > 0) {
+            throw new HttpError(400, 'The file was not uploaded because it has problems. Please fix them and upload again.', errors);
+        }
 
-        uploadId = await db.createUpload({
+        const fileName = path.basename(req.file.originalname);
+        // Upload and all its students are saved together or not at all
+        const uploadId = await db.createUploadWithStudents({
             school_id: schoolId,
-            file_name: path.basename(req.file.originalname),
+            file_name: fileName,
             file_path: filePath,
-            uploaded_by: req.user.username,
-            total_students: studentsData.length
-        });
+            uploaded_by: req.user.username
+        }, students);
 
-        const students = studentsData.map(row => {
-            const findValue = (possibleKeys) => {
-                const key = Object.keys(row).find(k => possibleKeys.some(pk => pk.toUpperCase() === k.toUpperCase()));
-                return key ? row[key] : '';
-            };
-            return {
-                upload_id: uploadId,
-                school_id: schoolId,
-                student_name: findValue(['student_name', 'name', 'student name']),
-                class: findValue(['class', 'grade', 'std']),
-                roll_number: findValue(['roll_number', 'roll no', 'roll', 'rollno']),
-                response_data: row
-            };
-        });
-        await db.insertStudents(students);
-
-        await triggerN8nWebhook(process.env.N8N_WEBHOOK_UPLOAD_NOTIFICATION, {
+        // Tell the admin; a failure here doesn't affect the upload itself
+        triggerN8nWebhook(process.env.N8N_WEBHOOK_UPLOAD_NOTIFICATION, {
             upload_id: uploadId,
             school_id: schoolId,
             school_name: school.school_name,
-            file_name: path.basename(req.file.originalname),
-            total_students: studentsData.length,
+            file_name: fileName,
+            total_students: students.length,
             admin_email: process.env.ADMIN_EMAIL,
             uploaded_at: new Date().toISOString()
         });
@@ -338,15 +371,13 @@ app.post('/api/upload', auth.requireRole('admin', 'school'), upload.single('file
             success: true,
             message: 'File uploaded successfully',
             upload_id: uploadId,
-            total_students: studentsData.length,
-            status: 'PENDING'
+            total_students: students.length,
+            status: 'PENDING',
+            warnings
         });
     } finally {
-        // Anything that failed leaves nothing behind: no file, no half-saved upload
-        if (!succeeded) {
-            removeFile(filePath);
-            if (uploadId) await db.deleteUpload(uploadId).catch(() => {});
-        }
+        // A failed upload leaves no file behind (the database part is a transaction)
+        if (!succeeded) removeFile(filePath);
     }
 }));
 
@@ -396,21 +427,30 @@ app.delete('/api/upload/:id', auth.requireRole('admin'), handle(async (req, res)
     res.json({ success: true, message: 'Upload and students data deleted successfully' });
 }));
 
-// Only one approval per upload at a time (PDF generation takes a few seconds)
-const approvalsInProgress = new Set();
+// Only one approval/email job per upload at a time (PDF generation takes a few seconds)
+const uploadsInProgress = new Set();
+
+async function withUploadLock(uploadId, res, fn) {
+    if (uploadsInProgress.has(uploadId)) {
+        return res.status(409).json({ error: 'This upload is already being processed' });
+    }
+    uploadsInProgress.add(uploadId);
+    try {
+        return await fn();
+    } finally {
+        uploadsInProgress.delete(uploadId);
+    }
+}
 
 app.post('/api/approve-upload', auth.requireRole('admin'), handle(async (req, res) => {
     const uploadId = parseId(req.body.upload_id);
     const { status } = req.body;
+    const notes = typeof req.body.notes === 'string' ? req.body.notes.trim().slice(0, MAX_NOTES_LENGTH) : '';
     if (!uploadId || !['APPROVED', 'REJECTED'].includes(status)) {
         return res.status(400).json({ error: 'upload_id and a status of APPROVED or REJECTED are required' });
     }
-    if (approvalsInProgress.has(uploadId)) {
-        return res.status(409).json({ error: 'This upload is already being processed' });
-    }
 
-    approvalsInProgress.add(uploadId);
-    try {
+    await withUploadLock(uploadId, res, async () => {
         const upload = await db.getUpload(uploadId);
         if (!upload) return res.status(404).json({ error: 'Upload not found' });
         if (upload.status !== 'PENDING') {
@@ -418,41 +458,52 @@ app.post('/api/approve-upload', auth.requireRole('admin'), handle(async (req, re
         }
 
         if (status === 'REJECTED') {
-            await db.transitionUploadStatus(uploadId, 'PENDING', 'REJECTED', req.user.username);
-        } else {
-            // Make the PDF first, so a failure leaves the upload PENDING and it can be retried
-            const pdfPath = reportPath(uploadId);
-            console.log(`🚀 Generating PDF for Upload #${uploadId}...`);
-            await generatePDF(uploadId, pdfPath, auth.issueRenderToken(uploadId));
-
-            const changed = await db.transitionUploadStatus(uploadId, 'PENDING', 'APPROVED', req.user.username);
-            if (!changed) {
-                removeFile(pdfPath);
-                return res.status(409).json({ error: 'Upload status changed while processing' });
-            }
-
-            const students = await db.getStudentsByUpload(uploadId);
-            await triggerN8nWebhook(process.env.N8N_WEBHOOK_APPROVAL_TRIGGER, {
-                upload_id: uploadId,
-                school_id: upload.school_id,
-                school_name: upload.school_name,
-                principal_email: upload.principal_email,
-                district: upload.district,
-                total_students: students.length,
-                file_name: upload.file_name,
-                approved_at: new Date().toISOString(),
-                // Signed, expiring link: works for this one PDF only
-                pdf_url: `${PUBLIC_BASE_URL}/generated-reports/report_${uploadId}.pdf?token=${auth.issueDownloadToken(uploadId)}`,
-                pdf_name: `Report_Card_${uploadId}.pdf`,
-                // n8n must send this back to /api/complete-upload
-                callback_token: auth.issueCallbackToken(uploadId)
-            });
+            // The reason is shown to the school so they know what to fix
+            await db.transitionUploadStatus(uploadId, 'PENDING', 'REJECTED', req.user.username, notes || null);
+            return res.json({ success: true, message: 'Upload rejected', upload_id: uploadId, status });
         }
 
-        res.json({ success: true, message: `Upload ${status.toLowerCase()} successfully`, upload_id: uploadId, status });
-    } finally {
-        approvalsInProgress.delete(uploadId);
-    }
+        // Make the PDF first, so a failure leaves the upload PENDING and it can be retried
+        const pdfPath = reportPath(uploadId);
+        await generatePDF(uploadId, pdfPath, auth.issueRenderToken(uploadId));
+
+        const changed = await db.transitionUploadStatus(uploadId, 'PENDING', 'APPROVED', req.user.username, notes || null);
+        if (!changed) {
+            removeFile(pdfPath);
+            return res.status(409).json({ error: 'Upload status changed while processing' });
+        }
+
+        const email = await sendReportEmail(upload);
+        res.json({
+            success: true,
+            message: 'Upload approved and report generated',
+            upload_id: uploadId,
+            status,
+            email_status: email.status,
+            warning: emailWarning(email)
+        });
+    });
+}));
+
+// Retry handing the report to n8n after an email failure
+app.post('/api/upload/:id/resend-email', auth.requireRole('admin'), handle(async (req, res) => {
+    const uploadId = parseId(req.params.id);
+    if (!uploadId) return res.status(404).json({ error: 'Upload not found' });
+
+    await withUploadLock(uploadId, res, async () => {
+        const upload = await db.getUpload(uploadId);
+        if (!upload) return res.status(404).json({ error: 'Upload not found' });
+        if (upload.status !== 'APPROVED') {
+            return res.status(409).json({ error: upload.status === 'COMPLETED' ? 'The report has already been emailed' : 'Only approved uploads can be emailed' });
+        }
+        const email = await sendReportEmail(upload);
+        res.json({
+            success: email.status === 'SENT',
+            email_status: email.status,
+            message: email.status === 'SENT' ? 'Report sent to n8n for emailing' : undefined,
+            warning: emailWarning(email)
+        });
+    });
 }));
 
 // User accounts
@@ -486,7 +537,7 @@ app.post('/api/users', auth.requireRole('admin'), handle(async (req, res) => {
 
 app.use((err, req, res, next) => {
     if (err instanceof HttpError) {
-        return res.status(err.status).json({ error: err.message });
+        return res.status(err.status).json({ error: err.message, ...(err.details ? { details: err.details } : {}) });
     }
     if (err instanceof multer.MulterError) {
         const message = err.code === 'LIMIT_FILE_SIZE' ? 'File is too large' : 'Invalid file upload';
@@ -522,18 +573,25 @@ async function ensureAdminAccount() {
 }
 
 async function startServer() {
-    const dbConnected = await testConnection();
-    if (!dbConnected) {
+    if (!(await testConnection())) {
         console.error('❌ Database connection failed. Not starting.');
         process.exit(1);
     }
     await ensureAdminAccount();
 
-    app.listen(PORT, () => {
+    const server = app.listen(PORT, () => {
         console.log(`\n🚀 Server running on http://localhost:${PORT}`);
         console.log(`📝 Environment: ${process.env.NODE_ENV || 'development'}`);
         console.log(`📁 Upload directory: ${UPLOAD_DIR}\n`);
     });
+
+    // Close the shared Chrome on shutdown
+    const shutdown = () => {
+        server.close();
+        generatePDF.closeBrowser().finally(() => process.exit(0));
+    };
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
 }
 
 if (require.main === module) startServer();

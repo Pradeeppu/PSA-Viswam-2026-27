@@ -1,5 +1,14 @@
 import { useState, useEffect } from 'react';
-import api, { downloadReport } from '../lib/api';
+import api, { downloadReport, errorMessage } from '../lib/api';
+import Alert from './Alert';
+
+// What the principal-email column shows for each email_status
+const EMAIL_LABELS = {
+    SENT: { text: '📧 Sent', badge: 'badge-completed' },
+    FAILED: { text: '⚠️ Failed', badge: 'badge-rejected' },
+    SKIPPED: { text: '⚠️ Not sent (n8n off)', badge: 'badge-pending' },
+    NOT_SENT: { text: '—', badge: 'badge-muted' }
+};
 
 function AdminPanel() {
     const [uploads, setUploads] = useState([]);
@@ -7,6 +16,8 @@ function AdminPanel() {
     const [selectedUpload, setSelectedUpload] = useState(null);
     const [students, setStudents] = useState([]);
     const [processing, setProcessing] = useState(false);
+    // Upload currently being approved / emailed, to show progress on its row
+    const [busyId, setBusyId] = useState(null);
     const [message, setMessage] = useState(null);
     const [filter, setFilter] = useState('ALL');
     const [selectedIds, setSelectedIds] = useState([]);
@@ -41,36 +52,58 @@ function AdminPanel() {
     };
 
     const handleApproval = async (uploadId, status) => {
-        if (!confirm(`Are you sure you want to ${status} this upload?`)) {
+        let notes = '';
+        if (status === 'REJECTED') {
+            // The school sees this reason in its upload history
+            const reason = prompt(`Reject upload #${uploadId}?\n\nTell the school what to fix (shown to them):`);
+            if (reason === null) return;
+            notes = reason;
+        } else if (!confirm(`Approve upload #${uploadId}? This generates the report and emails it to the principal.`)) {
             return;
         }
 
         setProcessing(true);
+        setBusyId(uploadId);
         setMessage(null);
 
         try {
             // The server records the logged-in admin as the reviewer
-            await api.post(`/approve-upload`, {
-                upload_id: uploadId,
-                status: status
-            });
+            const { data } = await api.post(`/approve-upload`, { upload_id: uploadId, status, notes });
 
-            setMessage({
-                type: 'success',
-                text: `✅ Upload ${status.toLowerCase()} successfully! ${status === 'APPROVED' ? 'Report generation triggered.' : ''}`
-            });
+            if (status === 'REJECTED') {
+                setMessage({ type: 'success', text: `Upload #${uploadId} rejected. The school can see the reason.` });
+            } else if (data.warning) {
+                setMessage({ type: 'warning', text: `Upload #${uploadId} approved and its report generated. ${data.warning}` });
+            } else {
+                setMessage({ type: 'success', text: `✅ Upload #${uploadId} approved. The report has been emailed to the principal.` });
+            }
 
             fetchUploads();
             setSelectedUpload(null);
             setStudents([]);
-
         } catch (error) {
-            setMessage({
-                type: 'error',
-                text: error.response?.data?.error || 'Action failed. Please try again.'
-            });
+            setMessage({ type: 'error', ...errorMessage(error, 'Action failed. Please try again.') });
         } finally {
             setProcessing(false);
+            setBusyId(null);
+        }
+    };
+
+    const handleResendEmail = async (uploadId) => {
+        setProcessing(true);
+        setBusyId(uploadId);
+        setMessage(null);
+        try {
+            const { data } = await api.post(`/upload/${uploadId}/resend-email`);
+            setMessage(data.warning
+                ? { type: 'warning', text: data.warning }
+                : { type: 'success', text: `📧 Report for upload #${uploadId} sent to the principal.` });
+            fetchUploads();
+        } catch (error) {
+            setMessage({ type: 'error', ...errorMessage(error, 'Could not resend the email.') });
+        } finally {
+            setProcessing(false);
+            setBusyId(null);
         }
     };
 
@@ -143,7 +176,8 @@ function AdminPanel() {
         total: uploads.length,
         pending: uploads.filter(u => u.status === 'PENDING').length,
         approved: uploads.filter(u => u.status === 'APPROVED').length,
-        completed: uploads.filter(u => u.status === 'COMPLETED').length
+        completed: uploads.filter(u => u.status === 'COMPLETED').length,
+        rejected: uploads.filter(u => u.status === 'REJECTED').length
     };
 
     const handleSelectAll = (e) => {
@@ -212,11 +246,7 @@ function AdminPanel() {
                     <p>Review and approve school data uploads</p>
                 </div>
 
-                {message && (
-                    <div className={`alert alert-${message.type}`}>
-                        {message.text}
-                    </div>
-                )}
+                <Alert message={message} />
 
                 {/* Statistics Cards */}
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1rem', marginBottom: '2rem' }}>
@@ -268,6 +298,12 @@ function AdminPanel() {
                     >
                         🎉 Completed ({stats.completed})
                     </button>
+                    <button
+                        className={`btn ${filter === 'REJECTED' ? 'btn-primary' : 'btn-secondary'}`}
+                        onClick={() => setFilter('REJECTED')}
+                    >
+                        ❌ Rejected ({stats.rejected})
+                    </button>
                 </div>
 
                 {/* Bulk Actions */}
@@ -312,6 +348,7 @@ function AdminPanel() {
                                 <th>File Name</th>
                                 <th>Students</th>
                                 <th>Status</th>
+                                <th>Principal Email</th>
                                 <th>Uploaded</th>
                                 <th>Actions</th>
                             </tr>
@@ -319,7 +356,7 @@ function AdminPanel() {
                         <tbody>
                             {filteredUploads.length === 0 ? (
                                 <tr>
-                                    <td colSpan="8" style={{ textAlign: 'center', padding: '2rem' }}>
+                                    <td colSpan="9" style={{ textAlign: 'center', padding: '2rem' }}>
                                         No uploads found
                                     </td>
                                 </tr>
@@ -345,9 +382,27 @@ function AdminPanel() {
                                             <span className={`badge ${getStatusBadge(upload.status)}`}>
                                                 {getStatusIcon(upload.status)} {upload.status}
                                             </span>
+                                            {upload.status === 'REJECTED' && upload.notes && (
+                                                <div><small style={{ color: 'var(--text-muted)' }}>{upload.notes}</small></div>
+                                            )}
+                                        </td>
+                                        <td>
+                                            {(() => {
+                                                const label = EMAIL_LABELS[upload.email_status] || EMAIL_LABELS.NOT_SENT;
+                                                return (
+                                                    <span className={`badge ${label.badge}`} title={upload.email_error || ''}>
+                                                        {label.text}
+                                                    </span>
+                                                );
+                                            })()}
                                         </td>
                                         <td>{new Date(upload.uploaded_at).toLocaleString()}</td>
                                         <td>
+                                            {busyId === upload.upload_id && (
+                                                <div style={{ marginBottom: '0.5rem', color: 'var(--text-muted)' }}>
+                                                    <span className="spinner"></span> Generating report...
+                                                </div>
+                                            )}
                                             <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
                                                 <button
                                                     className="btn btn-secondary"
@@ -363,6 +418,16 @@ function AdminPanel() {
                                                         style={{ padding: '0.5rem 1rem', fontSize: '0.875rem' }}
                                                     >
                                                         📊 Download PDF
+                                                    </button>
+                                                )}
+                                                {upload.status === 'APPROVED' && upload.email_status !== 'SENT' && (
+                                                    <button
+                                                        className="btn btn-secondary"
+                                                        onClick={() => handleResendEmail(upload.upload_id)}
+                                                        disabled={processing}
+                                                        style={{ padding: '0.5rem 1rem', fontSize: '0.875rem' }}
+                                                    >
+                                                        📧 Retry email
                                                     </button>
                                                 )}
                                                 {upload.status === 'PENDING' && (

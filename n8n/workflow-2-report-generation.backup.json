@@ -45,6 +45,10 @@
                         {
                             "name": "callback_token",
                             "value": "={{ $json.body.callback_token }}"
+                        },
+                        {
+                            "name": "callback_url",
+                            "value": "={{ $json.body.callback_url }}"
                         }
                     ]
                 },
@@ -110,7 +114,7 @@
         {
             "parameters": {
                 "method": "POST",
-                "url": "http://localhost:3000/api/complete-upload",
+                "url": "={{ $('Extract_Data').item.json.callback_url }}",
                 "sendBody": true,
                 "specifyBody": "json",
                 "jsonBody": "={{ JSON.stringify({ upload_id: Number($('Extract_Data').item.json.upload_id), callback_token: $('Extract_Data').item.json.callback_token }) }}",

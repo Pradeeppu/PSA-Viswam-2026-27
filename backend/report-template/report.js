@@ -1,6 +1,9 @@
 // Renders the principal report from /api/report-data/:id.
 // All values come from uploaded Excel files, so they are only ever inserted as text
 // (textContent), never as HTML. Never use innerHTML with report data here.
+//
+// When done, sets <body data-ready="true">, or data-ready="error" with data-error,
+// so the PDF generator knows whether the page rendered properly.
 
 function cell(tag, text, { bold = false, colSpan } = {}) {
     const el = document.createElement(tag);
@@ -21,11 +24,13 @@ function row(...cells) {
     return tr;
 }
 
-function showError(message) {
+function fail(message) {
     const p = document.createElement('p');
     p.style.color = 'red';
     p.textContent = message;
     document.body.appendChild(p);
+    document.body.dataset.error = message;
+    document.body.dataset.ready = 'error';
 }
 
 function getGrade(score) {
@@ -39,21 +44,22 @@ function getGrade(score) {
     return 'D';
 }
 
+const isNumeric = (v) => v !== null && v !== undefined && String(v).trim() !== '' && !isNaN(Number(String(v).trim()));
+
 async function renderReport() {
     try {
         const params = new URLSearchParams(window.location.search);
         const uploadId = params.get('id');
         if (!uploadId || !/^\d+$/.test(uploadId)) {
-            showError('No valid upload ID provided');
+            fail('No valid upload ID provided');
             return;
         }
 
         // The PDF generator supplies an Authorization header for this request.
         const res = await fetch(`/api/report-data/${uploadId}`);
         const data = await res.json();
-
         if (!res.ok || !data.success) {
-            showError(`Error: ${data.error || res.statusText}`);
+            fail(`Error: ${data.error || res.statusText}`);
             return;
         }
 
@@ -61,35 +67,22 @@ async function renderReport() {
         document.getElementById('school-name').textContent = data.school_name || 'School Name';
         document.getElementById('report-date').textContent = data.report_date || new Date().toLocaleDateString();
 
-        const students = data.students;
-        if (!students || students.length === 0) return;
-
-        const dataKeys = Object.keys(students[0].response_data || {});
+        const students = data.students || [];
+        // Decided by the server: score columns only, never roll numbers, class, IDs etc.
+        const subjects = data.subject_columns || [];
+        // Name / class / roll / school columns: already shown at the top of each student page
+        const hidden = new Set(data.identity_columns || []);
         const summaryTable = document.getElementById('summary-table');
 
-        // Columns where at least one student has a numeric value
-        const numericKeys = dataKeys.filter(key => students.some(s => {
-            const val = (s.response_data || {})[key];
-            return val !== '' && !isNaN(parseFloat(val));
-        }));
-
-        if (numericKeys.length > 0) {
-            numericKeys.forEach(key => {
-                let total = 0;
-                let count = 0;
-                students.forEach(s => {
-                    const val = parseFloat((s.response_data || {})[key]);
-                    if (!isNaN(val)) {
-                        total += val;
-                        count++;
-                    }
-                });
-                if (count > 0) {
-                    const avg = (total / count).toFixed(1);
-                    summaryTable.appendChild(row(cell('td', key), cell('td', avg), cell('td', getGrade(avg))));
-                }
-            });
-        } else {
+        let rowsAdded = 0;
+        subjects.forEach(key => {
+            const values = students.map(s => (s.response_data || {})[key]).filter(isNumeric).map(Number);
+            if (values.length === 0) return;
+            const avg = (values.reduce((a, b) => a + b, 0) / values.length).toFixed(1);
+            summaryTable.appendChild(row(cell('td', key), cell('td', avg), cell('td', getGrade(avg))));
+            rowsAdded++;
+        });
+        if (rowsAdded === 0) {
             summaryTable.appendChild(row(cell('td', 'No numeric subject data found for summary.', { colSpan: 3 })));
         }
 
@@ -106,14 +99,17 @@ async function renderReport() {
 
             const infoTable = page.querySelector('.info-table');
             Object.entries(student.response_data || {}).forEach(([key, val]) => {
+                if (hidden.has(key)) return;
                 infoTable.appendChild(row(cell('td', key, { bold: true }), cell('td', String(val ?? ''))));
             });
 
             document.body.appendChild(page);
         });
+
+        document.body.dataset.ready = 'true';
     } catch (err) {
         console.error('Render error:', err);
-        showError(`Error rendering report: ${err.message}`);
+        fail(`Error rendering report: ${err.message}`);
     }
 }
 

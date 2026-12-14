@@ -12,6 +12,7 @@
   --success: #10b981;
   --warning: #f59e0b;
   --error: #ef4444;
+  --danger: var(--error);
   --info: #3b82f6;
   
   --text-primary: #f8fafc;
@@ -387,6 +388,23 @@ textarea:focus {
   background: rgba(59, 130, 246, 0.1);
   border-color: var(--info);
   color: var(--info);
+}
+
+.alert-warning {
+  background: rgba(245, 158, 11, 0.1);
+  border-color: var(--warning);
+  color: var(--warning);
+}
+
+.alert ul {
+  margin: 0.5rem 0 0;
+  padding-left: 1.25rem;
+}
+
+.badge-muted {
+  background: rgba(148, 163, 184, 0.15);
+  color: var(--text-muted);
+  border: 1px solid var(--text-muted);
 }
 
 /* Navigation */

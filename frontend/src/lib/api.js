@@ -25,7 +25,11 @@ export const session = {
     }
 };
 
-const api = axios.create({ baseURL: '/api' });
+// Backend address. Empty in development (Vite proxies /api to localhost:3000);
+// set VITE_API_BASE_URL (e.g. https://reports-api.example.org) when the frontend is hosted separately.
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+
+const api = axios.create({ baseURL: `${API_BASE}/api` });
 
 api.interceptors.request.use((config) => {
     const token = session.token;
@@ -47,7 +51,7 @@ api.interceptors.response.use(
 
 // Downloads a generated report PDF using the logged-in session
 export async function downloadReport(uploadId) {
-    const response = await axios.get(`/generated-reports/report_${uploadId}.pdf`, {
+    const response = await axios.get(`${API_BASE}/generated-reports/report_${uploadId}.pdf`, {
         headers: { Authorization: `Bearer ${session.token}` },
         responseType: 'blob'
     });
@@ -57,6 +61,12 @@ export async function downloadReport(uploadId) {
     link.download = `Report_Card_${uploadId}.pdf`;
     link.click();
     URL.revokeObjectURL(url);
+}
+
+// Server error as a message plus an optional list of details (e.g. problems found in an Excel file)
+export function errorMessage(error, fallback = 'Something went wrong. Please try again.') {
+    const data = error.response?.data;
+    return { text: data?.error || fallback, details: Array.isArray(data?.details) ? data.details : [] };
 }
 
 export default api;
