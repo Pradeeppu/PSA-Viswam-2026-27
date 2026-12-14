@@ -57,7 +57,7 @@ The current user.
 
 ### `GET /api/schools`
 `{ "success": true, "schools": [{ "school_id", "school_name", "district" }] }`. School accounts get only their own school;
-admins also get `principal_email` and `created_at`.
+admins also get `udise_code`, `contact_name`, `phone` (the contact number), `principal_email`, `created_at` and `updated_at`.
 
 ### `GET /api/uploads`
 Uploads, newest first; school accounts get only their own approved (`APPROVED`/`COMPLETED`) ones. Each upload has:
@@ -118,13 +118,30 @@ On problems, **400**:
 
 ### `POST /api/schools`
 ```json
-{ "school_id": "SCH004", "school_name": "Lakeview School", "principal_email": "principal@example.org", "district": "optional" }
+{
+  "school_id": "SCH004", "school_name": "Lakeview School", "principal_email": "principal@example.org",
+  "udise_code": "36123456789", "contact_name": "K. Lakshmi", "phone": "98765 43210", "district": "Hyderabad"
+}
 ```
-The ID is 2–20 letters, numbers, dashes or underscores (stored in capitals). **400** with `details` if a field is wrong,
-**409** if the ID is taken. → **201** `{ "success": true, "school": {…} }`
+The ID is 2–20 letters, numbers, dashes or underscores (stored in capitals). `udise_code`, `contact_name`, `phone` and
+`district` are optional. A UDISE code is 11 digits (spaces are dropped); a contact number has 10–13 digits and may use
+`+ - ( )` and spaces. **400** with `details` if a field is wrong, **409** if the ID is taken or the UDISE code belongs
+to another school. → **201** `{ "success": true, "school": {…} }`
 
 ### `PUT /api/schools/:id`
-`{ "school_name", "principal_email", "district" }`: changes a school (the ID stays). **404** if there is no such school.
+The same fields without `school_id`: changes a school (the ID stays). An empty optional field is cleared. **404** if there
+is no such school, **409** if the UDISE code belongs to another school.
+
+### `GET /api/schools/excel` (admin)
+Every school as an Excel file ("NSF schools list.xlsx"): a **Schools** sheet with the columns School ID, School name,
+UDISE code, Contact name, Contact number, Email ID, District, and a "How to fill" sheet.
+
+### `POST /api/schools/import` (admin)
+Multipart form with `file`: that Excel file, edited. The **Schools** sheet is read (or the first sheet), with the
+headings in row 1 (common variants such as "UDISE", "Mobile" or "Email" also work). Rows are matched on School ID: an
+existing ID updates the school, a new one adds it. In an update, an empty UDISE code, contact name, contact number or
+district keeps the saved value. All rows are checked first; if any has a problem nothing is saved: **400** with
+`details` such as `"Row 4: The UDISE code must be exactly 11 digits."` → `{ "success": true, "created": 3, "updated": 27, "message" }`
 
 ### `GET /api/delivery-status?key_id=1`
 One row per school for that test (leave out `key_id` to count any upload):

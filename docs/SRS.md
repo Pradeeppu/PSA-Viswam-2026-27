@@ -23,7 +23,8 @@ The system is designed to streamline the assessment reporting process for the No
 ### 3. Functional Requirements
 #### 3.1 Tests, Schools & Data Upload (admin only)
 - Each test has an answer key of 60 questions: 20 each for Math, Science and English (a key with a different shape is saved with a warning).
-- Admins add schools (ID, name, principal email, district) and can edit them.
+- Admins keep a list of schools with their details: School ID, school name, UDISE code, contact name, contact number, email ID (where the report card is sent) and district. They can add and edit schools one by one, or download the list as Excel, edit it and import it again (all rows checked first; nothing saved if any row is wrong).
+- A UDISE code must be 11 digits and can belong to one school only; a contact number must have 10–13 digits.
 - The admin selects the school and the test from dropdown menus, and uploads that school's answer sheet.
 - A student whose answer sheet is completely blank is recorded as absent, not as 0.
 - The system shall support drag-and-drop file uploads for Excel format (.xlsx, .xls).
@@ -67,7 +68,7 @@ The system is designed to streamline the assessment reporting process for the No
 
 ### 5. Data Requirements
 #### 5.1 Database Schema
-- **Schools**: `school_id`, `school_name`, `principal_email`, `district`.
+- **Schools**: `school_id`, `school_name`, `udise_code` (unique), `contact_name`, `phone`, `principal_email`, `district`.
 - **Uploads**: `upload_id`, `school_id`, `status` (PENDING/APPROVED/REJECTED/COMPLETED), `file_path`.
 - **Students**: `student_id`, `upload_id`, `student_name`, `class`, `roll_number`, `response_data` (JSON).
 

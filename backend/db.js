@@ -45,6 +45,13 @@ async function migrate(conn) {
     const studentColumns = (await conn.all('PRAGMA table_info(students)')).map(c => c.name);
     // The options each student chose, by question code (JSON), for answer-key uploads
     if (!studentColumns.includes('answers')) await conn.exec('ALTER TABLE students ADD COLUMN answers TEXT');
+
+    // School contact details: the person to call and the school's UDISE code (11 digits).
+    // The existing "phone" column holds the contact number.
+    const schoolColumns = (await conn.all('PRAGMA table_info(schools)')).map(c => c.name);
+    if (!schoolColumns.includes('contact_name')) await conn.exec('ALTER TABLE schools ADD COLUMN contact_name TEXT');
+    if (!schoolColumns.includes('udise_code')) await conn.exec('ALTER TABLE schools ADD COLUMN udise_code TEXT');
+    await conn.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_schools_udise ON schools(udise_code) WHERE udise_code IS NOT NULL');
 }
 
 async function initDatabase() {
@@ -223,22 +230,69 @@ const db = {
 
     // Everything about every school, for admins
     async getSchoolsFull() {
-        return await this.query('SELECT school_id, school_name, principal_email, district, created_at FROM schools ORDER BY school_name');
+        return await this.query(`
+            SELECT school_id, school_name, udise_code, contact_name, phone, principal_email, district, created_at, updated_at
+            FROM schools ORDER BY school_name`);
     },
 
-    async createSchool({ school_id, school_name, principal_email, district }) {
+    async getSchoolByUdise(udiseCode) {
+        const rows = await this.query('SELECT school_id, school_name FROM schools WHERE udise_code = ?', [udiseCode]);
+        return rows[0];
+    },
+
+    async createSchool(s) {
         await this.query(
-            'INSERT INTO schools (school_id, school_name, principal_email, district) VALUES (?, ?, ?, ?)',
-            [school_id, school_name, principal_email, district || null]
+            `INSERT INTO schools (school_id, school_name, udise_code, contact_name, phone, principal_email, district)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            [s.school_id, s.school_name, s.udise_code || null, s.contact_name || null, s.phone || null, s.principal_email, s.district || null]
         );
     },
 
-    async updateSchool(schoolId, { school_name, principal_email, district }) {
+    async updateSchool(schoolId, s) {
         const result = await this.query(
-            'UPDATE schools SET school_name = ?, principal_email = ?, district = ?, updated_at = CURRENT_TIMESTAMP WHERE school_id = ?',
-            [school_name, principal_email, district || null, schoolId]
+            `UPDATE schools SET school_name = ?, udise_code = ?, contact_name = ?, phone = ?, principal_email = ?, district = ?,
+                updated_at = CURRENT_TIMESTAMP WHERE school_id = ?`,
+            [s.school_name, s.udise_code || null, s.contact_name || null, s.phone || null, s.principal_email, s.district || null, schoolId]
         );
         return result.changes === 1;
+    },
+
+    // Adds or updates many schools from an Excel file in one transaction (all or nothing).
+    // Rows are matched on school_id. In an update, an optional field left empty keeps its old value.
+    async importSchools(rows) {
+        const OPTIONAL = ['udise_code', 'contact_name', 'phone', 'district'];
+        return transaction(async (tx) => {
+            const existing = new Map((await tx.all('SELECT * FROM schools')).map(s => [s.school_id, s]));
+            // Clear the UDISE codes about to change first, so two schools can swap codes in one file
+            for (const row of rows) {
+                const old = existing.get(row.school_id);
+                if (old && row.udise_code && old.udise_code !== row.udise_code) {
+                    await tx.run('UPDATE schools SET udise_code = NULL WHERE school_id = ?', [row.school_id]);
+                }
+            }
+            let created = 0;
+            let updated = 0;
+            for (const row of rows) {
+                const old = existing.get(row.school_id);
+                const value = (name) => row[name] || (old && old[name]) || null;
+                if (old) {
+                    await tx.run(
+                        `UPDATE schools SET school_name = ?, principal_email = ?, ${OPTIONAL.map(f => `${f} = ?`).join(', ')},
+                            updated_at = CURRENT_TIMESTAMP WHERE school_id = ?`,
+                        [row.school_name, row.principal_email, ...OPTIONAL.map(value), row.school_id]
+                    );
+                    updated++;
+                } else {
+                    await tx.run(
+                        `INSERT INTO schools (school_id, school_name, principal_email, ${OPTIONAL.join(', ')})
+                         VALUES (?, ?, ?, ${OPTIONAL.map(() => '?').join(', ')})`,
+                        [row.school_id, row.school_name, row.principal_email, ...OPTIONAL.map(value)]
+                    );
+                    created++;
+                }
+            }
+            return { created, updated };
+        });
     },
 
     // ---------- Uploads ----------

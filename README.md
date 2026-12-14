@@ -66,8 +66,14 @@ Open http://localhost:5173 and log in as the admin.
 
 ### 3. Schools and school accounts
 
-Add schools on the **Delivery status** page (*Add school*: ID, name, principal email, district); the pencil on each row
-edits them. The report card is emailed to the principal email given there.
+The **Schools** page keeps each school's details: School ID, school name, UDISE code (11 digits), contact name,
+contact number, email ID and district. The report card is emailed to the email ID.
+
+- *Add school* adds one; the pencil on a row edits it (also on Delivery status).
+- For many schools at once: *Download Excel list* gives every school in an Excel file. Add or change rows and use
+  *Import from Excel*. Rows are matched on School ID: an existing ID updates that school, a new one adds a school.
+  If any row has a problem, nothing is saved and the page lists the rows to fix.
+- A UDISE code can belong to one school only. School ID, name and email ID are required; the rest is optional.
 
 School logins are optional. One can only see and download its own school's report cards, once approved:
 

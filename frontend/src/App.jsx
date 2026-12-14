@@ -1,17 +1,59 @@
-import { useState } from 'react';
-import { BrowserRouter as Router, Routes, Route, Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { useState, useEffect } from 'react';
+import { BrowserRouter as Router, Routes, Route, Link, NavLink, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { session } from './lib/api';
 import Login from './components/Login';
 import UploadAnswers from './components/UploadAnswers';
 import SchoolReports from './components/SchoolReports';
 import DeliveryStatus from './components/DeliveryStatus';
+import Schools from './components/Schools';
 import AdminPanel from './components/AdminPanel';
 import AnswerKeys from './components/AnswerKeys';
+import { EyeIcon, KeyIcon, LogoutIcon, MenuIcon, SchoolIcon, SheetIcon, StatusIcon, UploadIcon } from './components/Icons';
 import nsfLogo from './assets/nsf-logo.png';
+import nsfIcon from './assets/nsf-icon.png';
 
-function Navigation({ user, onLogout }) {
+// The left menu, in groups. Admins follow the work from top to bottom; schools only see their report cards.
+const ADMIN_MENU = [
+    { title: 'Overview', items: [{ to: '/status', label: 'Delivery status', Icon: StatusIcon }] },
+    {
+        title: 'Results',
+        items: [
+            { to: '/upload', label: 'Upload answers', Icon: UploadIcon },
+            { to: '/admin', label: 'Review uploads', Icon: EyeIcon }
+        ]
+    },
+    {
+        title: 'Setup',
+        items: [
+            { to: '/schools', label: 'Schools', Icon: SchoolIcon },
+            { to: '/keys', label: 'Answer keys', Icon: KeyIcon }
+        ]
+    }
+];
+const SCHOOL_MENU = [{ title: null, items: [{ to: '/', label: 'Report cards', Icon: SheetIcon }] }];
+
+const Brand = () => (
+    <Link to="/" className="side-brand" aria-label="NSF School Reports home">
+        <img className="brand-full" src={nsfLogo} alt="NorthSouth Foundation" />
+        {/* Shown instead of the full logo when the menu is narrowed to icons */}
+        <img className="brand-mark" src={nsfIcon} alt="NorthSouth Foundation" />
+        <span>School Reports</span>
+    </Link>
+);
+
+function Sidebar({ user, onLogout }) {
     const location = useLocation();
     const navigate = useNavigate();
+    // On narrow screens the menu is hidden behind a button
+    const [open, setOpen] = useState(false);
+
+    useEffect(() => { setOpen(false); }, [location.pathname]);
+    useEffect(() => {
+        if (!open) return undefined;
+        const onKey = (e) => { if (e.key === 'Escape') setOpen(false); };
+        document.addEventListener('keydown', onKey);
+        return () => document.removeEventListener('keydown', onKey);
+    }, [open]);
 
     const logout = () => {
         session.clear();
@@ -19,45 +61,51 @@ function Navigation({ user, onLogout }) {
         navigate('/login', { replace: true });
     };
 
-    const link = (to, label) => (
-        <li>
-            <Link to={to} className={`nav-link ${location.pathname === to ? 'active' : ''}`}>{label}</Link>
-        </li>
-    );
+    const menu = user.role === 'admin' ? ADMIN_MENU : SCHOOL_MENU;
 
     return (
-        <nav className="nav">
-            <div className="nav-container">
-                <Link to="/" className="nav-brand" aria-label="NSF School Reports home">
-                    <img src={nsfLogo} alt="NorthSouth Foundation" />
-                    <span className="nav-brand-text">
-                        School Reports
-                        <small>Assessment results and school report cards</small>
-                    </span>
-                </Link>
-                {user && (
-                    <ul className="nav-links">
-                        {user.role === 'admin' ? (
-                            <>
-                                {link('/status', 'Delivery status')}
-                                {link('/upload', 'Upload')}
-                                {link('/admin', 'Review uploads')}
-                                {link('/keys', 'Answer keys')}
-                            </>
-                        ) : link('/', 'Report cards')}
-                        <li className="nav-user">
-                            <span className="avatar" aria-hidden="true">{user.username.slice(0, 1)}</span>
-                            <span>{user.username}{user.school_name ? ` · ${user.school_name}` : ''}</span>
-                        </li>
-                        <li>
-                            <button className="btn btn-secondary btn-sm" onClick={logout}>
-                                Log out
-                            </button>
-                        </li>
-                    </ul>
-                )}
-            </div>
-        </nav>
+        <>
+            <header className="topbar">
+                <button type="button" className="btn btn-secondary btn-sm btn-square" onClick={() => setOpen(true)}
+                    aria-label="Open the menu" aria-expanded={open} aria-controls="side-menu">
+                    <MenuIcon className="btn-icon" />
+                </button>
+                <Brand />
+            </header>
+            {open && <div className="side-backdrop" onClick={() => setOpen(false)} />}
+
+            <aside id="side-menu" className={`sidebar ${open ? 'open' : ''}`}>
+                <Brand />
+                <nav className="side-nav" aria-label="Main menu">
+                    {menu.map((group, g) => (
+                        <div className="side-group" key={g}>
+                            {group.title && <div className="side-group-title">{group.title}</div>}
+                            <ul>
+                                {group.items.map(({ to, label, Icon }) => (
+                                    <li key={to}>
+                                        <NavLink to={to} end title={label} className={({ isActive }) => `side-link ${isActive ? 'active' : ''}`}>
+                                            <Icon className="side-icon" />
+                                            <span>{label}</span>
+                                        </NavLink>
+                                    </li>
+                                ))}
+                            </ul>
+                        </div>
+                    ))}
+                </nav>
+
+                <div className="side-user">
+                    <span className="avatar" aria-hidden="true">{user.username.slice(0, 1)}</span>
+                    <div className="side-user-text">
+                        <div className="side-user-name">{user.username}</div>
+                        <div className="side-user-role">{user.school_name || (user.role === 'admin' ? 'NSF admin' : 'School')}</div>
+                    </div>
+                    <button type="button" className="btn btn-secondary btn-sm btn-square" onClick={logout} title="Log out" aria-label="Log out">
+                        <LogoutIcon className="btn-icon" />
+                    </button>
+                </div>
+            </aside>
+        </>
     );
 }
 
@@ -72,19 +120,33 @@ function RequireRole({ user, roles, children }) {
 function App() {
     const [user, setUser] = useState(() => (session.token ? session.user : null));
 
+    const routes = (
+        <Routes>
+            <Route path="/login" element={user ? <Navigate to={user.role === 'admin' ? '/status' : '/'} replace /> : <Login onLogin={setUser} />} />
+            {/* Admins start on the delivery status; a school account sees its report cards */}
+            <Route path="/" element={<RequireRole user={user}>{user?.role === 'admin' ? <Navigate to="/status" replace /> : <SchoolReports user={user} />}</RequireRole>} />
+            <Route path="/status" element={<RequireRole user={user} roles={['admin']}><DeliveryStatus /></RequireRole>} />
+            <Route path="/schools" element={<RequireRole user={user} roles={['admin']}><Schools /></RequireRole>} />
+            <Route path="/upload" element={<RequireRole user={user} roles={['admin']}><UploadAnswers /></RequireRole>} />
+            <Route path="/admin" element={<RequireRole user={user} roles={['admin']}><AdminPanel /></RequireRole>} />
+            <Route path="/keys" element={<RequireRole user={user} roles={['admin']}><AnswerKeys /></RequireRole>} />
+            <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+    );
+
     return (
         <Router>
-            <Navigation user={user} onLogout={() => setUser(null)} />
-            <Routes>
-                <Route path="/login" element={user ? <Navigate to={user.role === 'admin' ? '/status' : '/'} replace /> : <Login onLogin={setUser} />} />
-                {/* Admins start on the delivery status; a school account sees its report cards */}
-                <Route path="/" element={<RequireRole user={user}>{user?.role === 'admin' ? <Navigate to="/status" replace /> : <SchoolReports user={user} />}</RequireRole>} />
-                <Route path="/status" element={<RequireRole user={user} roles={['admin']}><DeliveryStatus /></RequireRole>} />
-                <Route path="/upload" element={<RequireRole user={user} roles={['admin']}><UploadAnswers /></RequireRole>} />
-                <Route path="/admin" element={<RequireRole user={user} roles={['admin']}><AdminPanel /></RequireRole>} />
-                <Route path="/keys" element={<RequireRole user={user} roles={['admin']}><AnswerKeys /></RequireRole>} />
-                <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
+            {user ? (
+                <div className="app-shell">
+                    <Sidebar user={user} onLogout={() => setUser(null)} />
+                    <main className="app-main">{routes}</main>
+                </div>
+            ) : (
+                <>
+                    <header className="login-header"><Brand /></header>
+                    {routes}
+                </>
+            )}
         </Router>
     );
 }

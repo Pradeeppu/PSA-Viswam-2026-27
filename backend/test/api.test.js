@@ -199,7 +199,8 @@ test('every data endpoint needs a login', async () => {
         ['GET', '/api/uploads'], ['GET', '/api/schools'], ['GET', '/api/upload/1'], ['GET', '/api/report-data/1'],
         ['POST', '/api/approve-upload', { upload_id: 1, status: 'APPROVED' }], ['DELETE', '/api/upload/1'],
         ['POST', '/api/uploads/bulk-delete', { upload_ids: [1] }], ['GET', '/api/users'], ['POST', '/api/upload/1/resend-email'],
-        ['GET', '/api/delivery-status'], ['POST', '/api/schools', {}], ['PUT', '/api/schools/SCH001', {}], ['POST', '/api/upload/1/preview']
+        ['GET', '/api/delivery-status'], ['POST', '/api/schools', {}], ['PUT', '/api/schools/SCH001', {}], ['POST', '/api/upload/1/preview'],
+        ['GET', '/api/schools/excel'], ['POST', '/api/schools/import']
     ]) {
         assert.equal((await call(method, p, { body })).status, 401, `${method} ${p}`);
     }
@@ -599,6 +600,42 @@ test('admins add and edit schools; bad details are refused', async () => {
     assert.equal(all.json.schools.find(s => s.school_id === 'SCH009').principal_email, 'principal.hilltop@example.org');
 });
 
+test('schools keep a UDISE code, contact name and contact number', async () => {
+    const add = (body) => call('POST', '/api/schools', { token: tokens.admin, body });
+    const details = {
+        school_id: 'SCH011', school_name: 'Lake View School', principal_email: 'hm.lakeview@example.org',
+        udise_code: '3612 3456 789', contact_name: 'K. Lakshmi', phone: '+91 98765 43210', district: 'Hyderabad'
+    };
+    const ok = await add(details);
+    assert.equal(ok.status, 201, ok.text);
+    assert.equal(ok.json.school.udise_code, '36123456789'); // spaces dropped
+    assert.equal(ok.json.school.contact_name, 'K. Lakshmi');
+    assert.equal(ok.json.school.phone, '+91 98765 43210');
+
+    // UDISE must be 11 digits and belong to one school; the phone must look like a phone number
+    const badUdise = await add({ ...details, school_id: 'SCH012', udise_code: '12345' });
+    assert.equal(badUdise.status, 400);
+    assert.match(badUdise.json.error, /11 digits/);
+    const taken = await add({ ...details, school_id: 'SCH012' });
+    assert.equal(taken.status, 409);
+    assert.match(taken.json.error, /already belongs to Lake View School/);
+    assert.equal((await add({ ...details, school_id: 'SCH012', udise_code: '', phone: '12345' })).status, 400);
+    assert.equal((await add({ ...details, school_id: 'SCH012', udise_code: '', phone: 'call me' })).status, 400);
+
+    // Editing keeps the code with its own school, and optional fields can be cleared
+    const edit = await call('PUT', '/api/schools/SCH011', { token: tokens.admin, body: { ...details, contact_name: '', phone: '040 2345 6789' } });
+    assert.equal(edit.status, 200, edit.text);
+    assert.equal(edit.json.school.contact_name, null);
+    assert.equal(edit.json.school.phone, '040 2345 6789');
+
+    const listed = (await call('GET', '/api/schools', { token: tokens.admin })).json.schools.find(s => s.school_id === 'SCH011');
+    assert.equal(listed.udise_code, '36123456789');
+    // A school account sees only its own name, never other schools' contacts
+    const own = (await call('GET', '/api/schools', { token: tokens.s1 })).json.schools;
+    assert.equal(own.length, 1);
+    assert.equal(own[0].phone, undefined);
+});
+
 test('delivery status shows each school, and the date its report card was delivered', { timeout: 120000 }, async () => {
     await call('POST', '/api/schools', { token: tokens.admin, body: { school_id: 'SCH010', school_name: 'River Side School', principal_email: 'hm.riverside@example.org' } });
     const status = async () => (await call('GET', '/api/delivery-status', { token: tokens.admin })).json;
@@ -645,6 +682,77 @@ test('admins can preview a report card before approving it', { timeout: 120000 }
     assert.equal((await download(tokens.s1, `/generated-reports/report_${id}.pdf`)).status, 404);
     await call('POST', '/api/approve-upload', { token: tokens.admin, body: { upload_id: id, status: 'REJECTED' } });
     assert.equal((await call('POST', `/api/upload/${id}/preview`, { token: tokens.admin })).status, 409);
+});
+
+test('schools list downloads as Excel and imports back: adds, updates, all or nothing', async () => {
+    const importFile = (buffer, token = tokens.admin) => {
+        const form = new FormData();
+        form.append('file', new Blob([buffer]), 'schools.xlsx');
+        return call('POST', '/api/schools/import', { token, form });
+    };
+    const sheet = (rows) => {
+        const wb = xlsx.utils.book_new();
+        xlsx.utils.book_append_sheet(wb, xlsx.utils.json_to_sheet([{ Note: 'instructions' }]), 'How to fill');
+        xlsx.utils.book_append_sheet(wb, xlsx.utils.json_to_sheet(rows), 'Schools');
+        return xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    };
+
+    // The download has every school, in the layout the import reads
+    const file = await download(tokens.admin, '/api/schools/excel');
+    assert.equal(file.status, 200);
+    assert.match(file.disposition, /NSF schools list\.xlsx/);
+    const listed = xlsx.utils.sheet_to_json(xlsx.read(file.buffer).Sheets.Schools);
+    assert.deepEqual(Object.keys(listed[0]).slice(0, 2), ['School ID', 'School name']);
+    assert.ok(listed.some(r => r['School ID'] === 'SCH011' && r['UDISE code'] === '36123456789'));
+    assert.equal((await download(tokens.s1, '/api/schools/excel')).status, 403);
+
+    // One bad row: nothing is saved, and every problem is listed by row
+    const bad = await importFile(sheet([
+        { 'School ID': 'SCH020', 'School name': 'New Town School', 'UDISE code': '36120000001', 'Contact name': 'R. Rao', 'Contact number': '9876500001', 'Email ID': 'hm.newtown@example.org' },
+        { 'School ID': 'SCH021', 'School name': '', 'UDISE code': '123', 'Email ID': 'nope' },
+        { 'School ID': 'SCH022', 'School name': 'Old Town School', 'UDISE code': '36123456789', 'Email ID': 'hm.oldtown@example.org' }
+    ]));
+    assert.equal(bad.status, 400);
+    assert.ok(bad.json.details.some(d => /^Row 3: Please enter the school name/.test(d)));
+    assert.ok(bad.json.details.some(d => /^Row 3: The UDISE code must be exactly 11 digits/.test(d)));
+    assert.ok(bad.json.details.some(d => /^Row 4: UDISE code 36123456789 already belongs to Lake View School/.test(d)));
+    assert.equal((await call('GET', '/api/schools', { token: tokens.admin })).json.schools.some(s => s.school_id === 'SCH020'), false);
+
+    // Good file: one new school, one update (a number from Excel and an empty contact keep working)
+    const good = await importFile(sheet([
+        { 'School ID': 'sch020', 'School name': 'New Town School', 'UDISE code': 36120000001, 'Contact name': 'R. Rao', 'Contact number': 9876500001, 'Email ID': 'hm.newtown@example.org', District: 'Warangal' },
+        { 'School ID': 'SCH011', 'School name': 'Lake View High School', 'UDISE code': '', 'Contact name': '', 'Contact number': '', 'Email ID': 'principal.lakeview@example.org' }
+    ]));
+    assert.equal(good.status, 200, good.text);
+    assert.equal(good.json.created, 1);
+    assert.equal(good.json.updated, 1);
+    const schools = (await call('GET', '/api/schools', { token: tokens.admin })).json.schools;
+    const added = schools.find(s => s.school_id === 'SCH020');
+    assert.equal(added.udise_code, '36120000001');
+    assert.equal(added.phone, '9876500001');
+    const updated = schools.find(s => s.school_id === 'SCH011');
+    assert.equal(updated.school_name, 'Lake View High School');
+    assert.equal(updated.udise_code, '36123456789'); // empty cell kept the saved code
+    assert.equal(updated.phone, '040 2345 6789');
+
+    // Two schools can swap UDISE codes in one file
+    const swap = await importFile(sheet([
+        { 'School ID': 'SCH011', 'School name': 'Lake View High School', 'UDISE code': '36120000001', 'Email ID': 'principal.lakeview@example.org' },
+        { 'School ID': 'SCH020', 'School name': 'New Town School', 'UDISE code': '36123456789', 'Email ID': 'hm.newtown@example.org' }
+    ]));
+    assert.equal(swap.status, 200, swap.text);
+
+    // Missing columns, a duplicate row, schools and non-Excel files are refused
+    const noEmail = await importFile(sheet([{ 'School ID': 'SCH030', 'School name': 'X' }]));
+    assert.equal(noEmail.status, 400);
+    assert.match(noEmail.json.details[0], /Email ID/);
+    const twice = await importFile(sheet([
+        { 'School ID': 'SCH031', 'School name': 'A', 'Email ID': 'a@example.org' },
+        { 'School ID': 'SCH031', 'School name': 'B', 'Email ID': 'b@example.org' }
+    ]));
+    assert.match(twice.json.details[0], /also on row 2/);
+    assert.equal((await importFile(sheet([{ 'School ID': 'SCH032', 'School name': 'A', 'Email ID': 'a@example.org' }]), tokens.s1)).status, 403);
+    assert.equal((await importFile(Buffer.from('not excel'))).status, 400);
 });
 
 // ---------- Report card numbers ----------

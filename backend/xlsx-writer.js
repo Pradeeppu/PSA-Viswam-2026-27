@@ -112,7 +112,9 @@ function buildSheet(sheet, styleIndex, isActive) {
             if (v.type === 'list') {
                 parts.push(`<dataValidation type="list"${common}><formula1>"${esc(v.list.join(','))}"</formula1></dataValidation>`);
             } else {
-                parts.push(`<dataValidation type="whole" operator="between"${common}><formula1>${v.min}</formula1><formula2>${v.max}</formula2></dataValidation>`);
+                // 'whole' (a whole number from min to max) or 'textLength' (min to max characters)
+                const type = v.type === 'textLength' ? 'textLength' : 'whole';
+                parts.push(`<dataValidation type="${type}" operator="between"${common}><formula1>${v.min}</formula1><formula2>${v.max}</formula2></dataValidation>`);
             }
         }
         parts.push('</dataValidations>');

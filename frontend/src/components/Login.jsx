@@ -35,9 +35,9 @@ function Login({ onLogin }) {
                         <h2>NSF School Reports</h2>
                         <p>Student assessment results for NorthSouth Foundation partner schools.</p>
                         <ul>
-                            <li>Fill in the answer sheet for your test</li>
-                            <li>Upload it here; NSF marks it</li>
-                            <li>The principal receives the report by email</li>
+                            <li>NSF marks every student's answers</li>
+                            <li>The principal receives the school report card by email</li>
+                            <li>Schools can download their report cards here</li>
                         </ul>
                     </div>
                 </div>
@@ -45,7 +45,7 @@ function Login({ onLogin }) {
                 <form className="login-form" onSubmit={handleSubmit}>
                     <p className="eyebrow">Welcome</p>
                     <h1>Log in</h1>
-                    <p>Use the username and password NSF gave your school.</p>
+                    <p>Use the username and password NSF gave you.</p>
 
                     {error && <div className="alert alert-error" role="alert">{error}</div>}
 

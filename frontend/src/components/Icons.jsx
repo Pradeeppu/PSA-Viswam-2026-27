@@ -52,3 +52,15 @@ export const SchoolIcon = (props) => (
 export const PencilIcon = (props) => (
     <svg {...base} {...props}><path d="M4 20h4L19 9l-4-4L4 16v4Z" /><path d="m13.5 6.5 4 4" /></svg>
 );
+
+export const StatusIcon = (props) => (
+    <svg {...base} {...props}><path d="m4 7 2 2 3-3" /><path d="m4 15 2 2 3-3" /><path d="M12 8h8M12 16h8" /></svg>
+);
+
+export const MenuIcon = (props) => (
+    <svg {...base} {...props}><path d="M4 6h16M4 12h16M4 18h16" /></svg>
+);
+
+export const LogoutIcon = (props) => (
+    <svg {...base} {...props}><path d="M15 4h3a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-3" /><path d="M10 16l-4-4 4-4" /><path d="M6 12h10" /></svg>
+);

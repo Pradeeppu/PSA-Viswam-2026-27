@@ -1,7 +1,8 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import api, { downloadReport, errorMessage } from '../lib/api';
 import Alert from './Alert';
+import SchoolForm, { EMPTY_SCHOOL, schoolFormValues } from './SchoolForm';
 import { DownloadIcon, InboxIcon, PencilIcon, SchoolIcon, UploadIcon } from './Icons';
 import useCountUp from '../lib/useCountUp';
 
@@ -47,8 +48,6 @@ function saveCsv(rows, fileName) {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-const EMPTY_FORM = { school_id: '', school_name: '', principal_email: '', district: '' };
-
 function DeliveryStatus() {
     const [tests, setTests] = useState(null);
     const [keyId, setKeyId] = useState('');
@@ -58,9 +57,6 @@ function DeliveryStatus() {
     const [message, setMessage] = useState(null);
     // School form in the side panel: null when closed, { mode: 'add' | 'edit', values }
     const [form, setForm] = useState(null);
-    const [formError, setFormError] = useState(null);
-    const [saving, setSaving] = useState(false);
-    const firstField = useRef(null);
 
     useEffect(() => {
         api.get('/answer-keys')
@@ -89,15 +85,6 @@ function DeliveryStatus() {
         return () => clearInterval(timer);
     }, [keyId]);
 
-    // The side panel closes with Escape and starts on its first field
-    useEffect(() => {
-        if (!form) return undefined;
-        firstField.current?.focus();
-        const onKey = (e) => { if (e.key === 'Escape') setForm(null); };
-        document.addEventListener('keydown', onKey);
-        return () => document.removeEventListener('keydown', onKey);
-    }, [form?.mode]);
-
     const test = tests?.find(t => String(t.key_id) === keyId);
     const schools = data?.schools || [];
     const counts = data?.counts || {};
@@ -105,31 +92,14 @@ function DeliveryStatus() {
     const delivered = counts.DELIVERED || 0;
     const query = search.trim().toLowerCase();
     const shown = schools.filter(s => (filter === 'ALL' || s.state === filter)
-        && (!query || [s.school_name, s.school_id, s.district, s.principal_email].some(v => (v || '').toLowerCase().includes(query))));
+        && (!query || [s.school_name, s.school_id, s.udise_code, s.district, s.principal_email].some(v => (v || '').toLowerCase().includes(query))));
 
-    const openAdd = () => { setFormError(null); setForm({ mode: 'add', values: { ...EMPTY_FORM } }); };
-    const openEdit = (s) => {
-        setFormError(null);
-        setForm({ mode: 'edit', values: { school_id: s.school_id, school_name: s.school_name, principal_email: s.principal_email || '', district: s.district || '' } });
-    };
-    const setField = (name) => (e) => setForm(f => ({ ...f, values: { ...f.values, [name]: e.target.value } }));
-
-    const saveSchool = async (e) => {
-        e.preventDefault();
-        setSaving(true);
-        setFormError(null);
-        const { school_id, ...rest } = form.values;
-        try {
-            if (form.mode === 'add') await api.post('/schools', form.values);
-            else await api.put(`/schools/${encodeURIComponent(school_id)}`, rest);
-            setMessage({ type: 'success', text: form.mode === 'add' ? `${form.values.school_name} added.` : `${form.values.school_name} updated.` });
-            setForm(null);
-            load();
-        } catch (error) {
-            setFormError({ type: 'error', ...errorMessage(error, 'Could not save the school.') });
-        } finally {
-            setSaving(false);
-        }
+    const openAdd = () => setForm({ mode: 'add', values: { ...EMPTY_SCHOOL } });
+    const openEdit = (s) => setForm({ mode: 'edit', values: schoolFormValues(s) });
+    const saved = (school, mode) => {
+        setForm(null);
+        setMessage({ type: 'success', text: mode === 'add' ? `${school.school_name} added.` : `${school.school_name} updated.` });
+        load();
     };
 
     const downloadPdf = async (s) => {
@@ -212,7 +182,7 @@ function DeliveryStatus() {
                     </div>
                     <div className="form-group grow">
                         <label htmlFor="status-search">Find a school</label>
-                        <input id="status-search" type="text" placeholder="Name, ID, district or email" value={search} onChange={(e) => setSearch(e.target.value)} />
+                        <input id="status-search" type="text" placeholder="Name, ID, UDISE, district or email" value={search} onChange={(e) => setSearch(e.target.value)} />
                     </div>
                     <div className="delivery-progress" aria-label={`${delivered} of ${total} schools delivered`}>
                         <div className="delivery-progress-text">
@@ -267,6 +237,7 @@ function DeliveryStatus() {
                                         <div className="cell-title">{s.school_name}</div>
                                         <div className="cell-sub">{[s.school_id, s.district].filter(Boolean).join(' · ')}</div>
                                         <div className="cell-sub only-narrow">{s.principal_email}</div>
+                                        {(s.contact_name || s.phone) && <div className="cell-sub">{[s.contact_name, s.phone].filter(Boolean).join(' · ')}</div>}
                                     </td>
                                     <td className="hide-narrow"><span className="truncate" title={s.principal_email}>{s.principal_email}</span></td>
                                     <td>
@@ -288,50 +259,7 @@ function DeliveryStatus() {
                 </div>
             </div>
 
-            {form && (
-                <div className="drawer-backdrop" onClick={() => setForm(null)}>
-                    <aside className="drawer drawer-narrow" role="dialog" aria-modal="true" aria-labelledby="school-form-title" onClick={(e) => e.stopPropagation()}>
-                        <form onSubmit={saveSchool} className="drawer-form">
-                            <div className="drawer-head">
-                                <div>
-                                    <p className="eyebrow">{form.mode === 'add' ? 'New school' : form.values.school_id}</p>
-                                    <h2 id="school-form-title">{form.mode === 'add' ? 'Add a school' : 'Edit school'}</h2>
-                                </div>
-                                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setForm(null)}>Close</button>
-                            </div>
-                            <div className="drawer-body">
-                                <Alert message={formError} />
-                                {form.mode === 'add' && (
-                                    <div className="form-group">
-                                        <label htmlFor="f-id">School ID</label>
-                                        <input id="f-id" ref={firstField} type="text" value={form.values.school_id} onChange={setField('school_id')} placeholder="For example SCH004" maxLength={20} required />
-                                        <div className="hint">A short code that never changes. It cannot be edited later.</div>
-                                    </div>
-                                )}
-                                <div className="form-group">
-                                    <label htmlFor="f-name">School name</label>
-                                    <input id="f-name" ref={form.mode === 'edit' ? firstField : undefined} type="text" value={form.values.school_name} onChange={setField('school_name')} maxLength={150} required />
-                                </div>
-                                <div className="form-group">
-                                    <label htmlFor="f-email">Principal email</label>
-                                    <input id="f-email" type="email" value={form.values.principal_email} onChange={setField('principal_email')} maxLength={254} required />
-                                    <div className="hint">The report card is emailed here when an upload is approved.</div>
-                                </div>
-                                <div className="form-group">
-                                    <label htmlFor="f-district">District <span className="muted">(optional)</span></label>
-                                    <input id="f-district" type="text" value={form.values.district} onChange={setField('district')} maxLength={100} />
-                                </div>
-                            </div>
-                            <div className="drawer-foot">
-                                <button type="submit" className="btn btn-primary" disabled={saving}>
-                                    {saving && <span className="spinner"></span>} {form.mode === 'add' ? 'Add school' : 'Save changes'}
-                                </button>
-                                <button type="button" className="btn btn-secondary" onClick={() => setForm(null)}>Cancel</button>
-                            </div>
-                        </form>
-                    </aside>
-                </div>
-            )}
+            {form && <SchoolForm mode={form.mode} initial={form.values} onClose={() => setForm(null)} onSaved={saved} />}
         </div>
     );
 }

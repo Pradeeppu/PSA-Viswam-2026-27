@@ -18,6 +18,7 @@ const { parseAnswerKey, markAnswerSheet, subjectsOf } = require('./answer-key');
 const templates = require('./templates');
 const mailer = require('./mailer');
 const { buildReport } = require('./report-stats');
+const { checkSchool, parseSchoolSheet, schoolsWorkbook } = require('./schools');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -26,8 +27,6 @@ const FRONTEND_URL = (process.env.FRONTEND_URL || 'http://localhost:5173').repla
 const REPORTS_DIR = path.resolve(__dirname, process.env.REPORTS_DIR || 'n8n_files');
 const UPLOAD_DIR = path.resolve(__dirname, process.env.UPLOAD_DIR || 'uploads');
 const USERNAME_PATTERN = /^[A-Za-z0-9._-]{3,50}$/;
-const SCHOOL_ID_PATTERN = /^[A-Za-z0-9_-]{2,20}$/;
-const EMAIL_PATTERN = /^[^\s@<>"',;]+@[^\s@<>"',;]+\.[^\s@<>"',;]+$/;
 // Uploads a school account can see: only once its report has been approved
 const VISIBLE_TO_SCHOOLS = ['APPROVED', 'COMPLETED'];
 const REPORT_TIMEZONE = process.env.REPORT_TIMEZONE || 'Asia/Kolkata';
@@ -302,35 +301,67 @@ app.get('/api/schools', auth.requireAuth, handle(async (req, res) => {
 
 // Checks the school form; returns the cleaned values or throws a 400
 function schoolFields(body, { withId }) {
-    const clean = (v, max) => String(v ?? '').trim().slice(0, max + 1);
-    const fields = {
-        school_name: clean(body.school_name, 150),
-        principal_email: clean(body.principal_email, 254),
-        district: clean(body.district, 100)
-    };
-    const problems = [];
-    if (withId) {
-        fields.school_id = clean(body.school_id, 20).toUpperCase();
-        if (!SCHOOL_ID_PATTERN.test(fields.school_id)) problems.push('School ID must be 2-20 letters, numbers, dashes or underscores (for example SCH004).');
-    }
-    if (!fields.school_name || fields.school_name.length > 150) problems.push('Please enter the school name (150 characters at most).');
-    if (!EMAIL_PATTERN.test(fields.principal_email) || fields.principal_email.length > 254) problems.push('Please enter a valid principal email address.');
-    if (fields.district.length > 100) problems.push('The district is too long (100 characters at most).');
+    const { values, problems } = checkSchool(body, { withId });
     if (problems.length) throw new HttpError(400, problems[0], problems.length > 1 ? problems : undefined);
-    return fields;
+    return values;
+}
+
+// A UDISE code belongs to one school only
+async function assertUdiseFree(udiseCode, schoolId) {
+    if (!udiseCode) return;
+    const owner = await db.getSchoolByUdise(udiseCode);
+    if (owner && owner.school_id !== schoolId) {
+        throw new HttpError(409, `UDISE code ${udiseCode} already belongs to ${owner.school_name} (${owner.school_id}).`);
+    }
 }
 
 app.post('/api/schools', auth.requireRole('admin'), handle(async (req, res) => {
     const fields = schoolFields(req.body || {}, { withId: true });
     if (await db.getSchool(fields.school_id)) throw new HttpError(409, `School ID ${fields.school_id} is already used.`);
+    await assertUdiseFree(fields.udise_code, fields.school_id);
     await db.createSchool(fields);
     res.status(201).json({ success: true, school: await db.getSchool(fields.school_id) });
 }));
 
 app.put('/api/schools/:id', auth.requireRole('admin'), handle(async (req, res) => {
     const fields = schoolFields(req.body || {}, { withId: false });
-    if (!(await db.updateSchool(req.params.id, fields))) throw new HttpError(404, 'School not found');
+    if (!(await db.getSchool(req.params.id))) throw new HttpError(404, 'School not found');
+    await assertUdiseFree(fields.udise_code, req.params.id);
+    await db.updateSchool(req.params.id, fields);
     res.json({ success: true, school: await db.getSchool(req.params.id) });
+}));
+
+// All schools as an Excel file: edit it, add rows, and import it again
+app.get('/api/schools/excel', auth.requireRole('admin'), handle(async (req, res) => {
+    sendXlsx(res, schoolsWorkbook(await db.getSchoolsFull()), 'NSF schools list');
+}));
+
+// Adds new schools and updates existing ones (matched on School ID) from an Excel file. All or nothing.
+app.post('/api/schools/import', auth.requireRole('admin'), upload.single('file'), handle(async (req, res) => {
+    const filePath = req.file && req.file.path;
+    try {
+        if (!req.file) throw new HttpError(400, 'No file uploaded');
+        if (!looksLikeExcel(filePath)) throw new HttpError(400, 'This is not a valid Excel file');
+        const { schools, errors } = parseSchoolSheet(parseExcelFile(filePath, 'schools'));
+
+        // UDISE codes already saved for another school, unless this file gives that school a new code
+        const saved = await db.getSchoolsFull();
+        for (const s of schools) {
+            const owner = s.udise_code && saved.find(o => o.udise_code === s.udise_code && o.school_id !== s.school_id);
+            const ownerRow = owner && schools.find(r => r.school_id === owner.school_id);
+            if (owner && !(ownerRow && ownerRow.udise_code)) {
+                errors.push(`Row ${s.line}: UDISE code ${s.udise_code} already belongs to ${owner.school_name} (${owner.school_id}).`);
+            }
+        }
+        if (errors.length) {
+            throw new HttpError(400, 'No schools were saved because the file has problems. Please fix them and import again.', errors);
+        }
+        const { created, updated } = await db.importSchools(schools.map(({ line, ...s }) => s));
+        const parts = [created && `${created} new school${created === 1 ? '' : 's'} added`, updated && `${updated} updated`].filter(Boolean);
+        res.json({ success: true, created, updated, message: `${parts.join(', ')}.` });
+    } finally {
+        removeFile(filePath);
+    }
 }));
 
 // Which schools have received their report for a test, and when.
@@ -356,6 +387,9 @@ app.get('/api/delivery-status', auth.requireRole('admin'), handle(async (req, re
             school_id: school.school_id,
             school_name: school.school_name,
             district: school.district,
+            udise_code: school.udise_code,
+            contact_name: school.contact_name,
+            phone: school.phone,
             principal_email: school.principal_email,
             state,
             upload_id: upload ? upload.upload_id : null,
