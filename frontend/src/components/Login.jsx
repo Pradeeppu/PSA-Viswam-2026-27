@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import api, { session } from '../lib/api';
+import nsfIcon from '../assets/nsf-icon.png';
 
 function Login({ onLogin }) {
     const navigate = useNavigate();
@@ -17,7 +18,7 @@ function Login({ onLogin }) {
             const { data } = await api.post('/auth/login', { username, password });
             session.save(data.token, data.user);
             onLogin(data.user);
-            navigate(data.user.role === 'admin' ? '/admin' : '/', { replace: true });
+            navigate(data.user.role === 'admin' ? '/status' : '/', { replace: true });
         } catch (err) {
             setError(err.response?.data?.error || 'Login failed. Please try again.');
         } finally {
@@ -26,16 +27,28 @@ function Login({ onLogin }) {
     };
 
     return (
-        <div className="container" style={{ maxWidth: '420px' }}>
-            <div className="card">
-                <div className="card-header">
-                    <h1 className="card-title">🔐 Log in</h1>
-                    <p>Schools and NSF admins sign in with the account they were given.</p>
+        <div className="login-wrap">
+            <div className="login-card">
+                <div className="login-side">
+                    <div>
+                        <img className="login-mark" src={nsfIcon} alt="" />
+                        <h2>NSF School Reports</h2>
+                        <p>Student assessment results for NorthSouth Foundation partner schools.</p>
+                        <ul>
+                            <li>Fill in the answer sheet for your test</li>
+                            <li>Upload it here; NSF marks it</li>
+                            <li>The principal receives the report by email</li>
+                        </ul>
+                    </div>
                 </div>
 
-                {error && <div className="alert alert-error">{error}</div>}
+                <form className="login-form" onSubmit={handleSubmit}>
+                    <p className="eyebrow">Welcome</p>
+                    <h1>Log in</h1>
+                    <p>Use the username and password NSF gave your school.</p>
 
-                <form onSubmit={handleSubmit}>
+                    {error && <div className="alert alert-error" role="alert">{error}</div>}
+
                     <div className="form-group">
                         <label htmlFor="username">Username</label>
                         <input
@@ -45,6 +58,7 @@ function Login({ onLogin }) {
                             value={username}
                             onChange={(e) => setUsername(e.target.value)}
                             disabled={loading}
+                            autoFocus
                             required
                         />
                     </div>
@@ -61,7 +75,7 @@ function Login({ onLogin }) {
                         />
                     </div>
                     <button type="submit" className="btn btn-primary" disabled={loading} style={{ width: '100%' }}>
-                        {loading ? <><span className="spinner"></span> Logging in...</> : 'Log in'}
+                        {loading ? <><span className="spinner"></span> Logging in…</> : 'Log in'}
                     </button>
                 </form>
             </div>

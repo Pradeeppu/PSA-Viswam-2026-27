@@ -66,7 +66,7 @@ async function generatePDF(uploadId, outputPath, renderToken) {
 
         // Applies to the report-data fetch the page makes. The token is not put in the URL.
         await page.setExtraHTTPHeaders({ Authorization: `Bearer ${renderToken}` });
-        await page.setViewport({ width: 794, height: 1123, deviceScaleFactor: 2 }); // A4 at 96dpi
+        await page.setViewport({ width: 703, height: 1000, deviceScaleFactor: 2 }); // A4 less the page margins, at 96dpi
 
         const reportUrl = `${base}/report-template/report.html?id=${encodeURIComponent(uploadId)}`;
         await page.goto(reportUrl, { waitUntil: 'networkidle0', timeout: 60000 });
@@ -84,7 +84,14 @@ async function generatePDF(uploadId, outputPath, renderToken) {
             path: tmpPath,
             format: 'A4',
             printBackground: true,
-            margin: { top: '0mm', right: '0mm', bottom: '0mm', left: '0mm' }
+            margin: { top: '12mm', right: '12mm', bottom: '16mm', left: '12mm' },
+            // Page numbers on every page (fixed text only: no uploaded data goes in here)
+            displayHeaderFooter: true,
+            headerTemplate: '<span></span>',
+            footerTemplate: `<div style="width:100%;padding:0 12mm;font-family:'Segoe UI',Arial,sans-serif;font-size:7.5px;color:#5B6B65;display:flex;justify-content:space-between;">
+                <span>NorthSouth Foundation · School report card</span>
+                <span>Page <span class="pageNumber"></span> of <span class="totalPages"></span></span>
+            </div>`
         });
         fs.renameSync(tmpPath, outputPath);
 

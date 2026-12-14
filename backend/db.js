@@ -30,10 +30,21 @@ async function migrate(conn) {
     const add = async (name, type) => {
         if (!columns.includes(name)) await conn.exec(`ALTER TABLE uploads ADD COLUMN ${name} ${type}`);
     };
-    // NOT_SENT | SENT | FAILED | SKIPPED (n8n not configured)
+    // NOT_SENT | SENT | FAILED | SKIPPED (email not set up)
     await add('email_status', "TEXT DEFAULT 'NOT_SENT'");
     await add('email_error', 'TEXT');
     await add('email_attempted_at', 'DATETIME');
+    // Answer key the upload was marked with (NULL for files that already hold scores)
+    await add('key_id', 'INTEGER REFERENCES answer_keys(key_id)');
+    // When the report reached the principal (the email was sent)
+    if (!columns.includes('delivered_at')) {
+        await add('delivered_at', 'DATETIME');
+        await conn.exec("UPDATE uploads SET delivered_at = email_attempted_at WHERE status = 'COMPLETED' AND delivered_at IS NULL");
+    }
+
+    const studentColumns = (await conn.all('PRAGMA table_info(students)')).map(c => c.name);
+    // The options each student chose, by question code (JSON), for answer-key uploads
+    if (!studentColumns.includes('answers')) await conn.exec('ALTER TABLE students ADD COLUMN answers TEXT');
 }
 
 async function initDatabase() {
@@ -100,6 +111,17 @@ async function initDatabase() {
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (school_id) REFERENCES schools(school_id) ON DELETE CASCADE,
                 CHECK ((role = 'school' AND school_id IS NOT NULL) OR (role = 'admin' AND school_id IS NULL))
+            );
+
+            -- One per test: the questions with their correct answers, as JSON
+            CREATE TABLE IF NOT EXISTS answer_keys (
+                key_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                class_name TEXT,
+                file_name TEXT,
+                questions TEXT NOT NULL,
+                uploaded_by TEXT,
+                uploaded_at DATETIME DEFAULT CURRENT_TIMESTAMP
             );
         `);
         await migrate(conn);
@@ -199,24 +221,45 @@ const db = {
         return await this.query('SELECT school_id, school_name, district FROM schools ORDER BY school_name');
     },
 
+    // Everything about every school, for admins
+    async getSchoolsFull() {
+        return await this.query('SELECT school_id, school_name, principal_email, district, created_at FROM schools ORDER BY school_name');
+    },
+
+    async createSchool({ school_id, school_name, principal_email, district }) {
+        await this.query(
+            'INSERT INTO schools (school_id, school_name, principal_email, district) VALUES (?, ?, ?, ?)',
+            [school_id, school_name, principal_email, district || null]
+        );
+    },
+
+    async updateSchool(schoolId, { school_name, principal_email, district }) {
+        const result = await this.query(
+            'UPDATE schools SET school_name = ?, principal_email = ?, district = ?, updated_at = CURRENT_TIMESTAMP WHERE school_id = ?',
+            [school_name, principal_email, district || null, schoolId]
+        );
+        return result.changes === 1;
+    },
+
     // ---------- Uploads ----------
 
     // Saves an upload and all its students in one transaction: either all of it is stored or none.
     async createUploadWithStudents(upload, students) {
         return transaction(async (tx) => {
             const result = await tx.run(
-                `INSERT INTO uploads (school_id, file_name, file_path, uploaded_by, total_students, status)
-                 VALUES (?, ?, ?, ?, ?, 'PENDING')`,
-                [upload.school_id, upload.file_name, upload.file_path, upload.uploaded_by, students.length]
+                `INSERT INTO uploads (school_id, file_name, file_path, uploaded_by, total_students, status, key_id)
+                 VALUES (?, ?, ?, ?, ?, 'PENDING', ?)`,
+                [upload.school_id, upload.file_name, upload.file_path, upload.uploaded_by, students.length, upload.key_id || null]
             );
             const uploadId = result.lastID;
             const stmt = await tx.prepare(
-                `INSERT INTO students (upload_id, school_id, student_name, class, roll_number, response_data)
-                 VALUES (?, ?, ?, ?, ?, ?)`
+                `INSERT INTO students (upload_id, school_id, student_name, class, roll_number, response_data, answers)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)`
             );
             try {
                 for (const s of students) {
-                    await stmt.run([uploadId, upload.school_id, s.student_name, s.class, s.roll_number, JSON.stringify(s.response_data)]);
+                    await stmt.run([uploadId, upload.school_id, s.student_name, s.class, s.roll_number,
+                        JSON.stringify(s.response_data), s.answers ? JSON.stringify(s.answers) : null]);
                 }
             } finally {
                 await stmt.finalize();
@@ -229,9 +272,10 @@ const db = {
     async getAllUploads(schoolId = null) {
         const where = schoolId ? 'WHERE u.school_id = ?' : '';
         return await this.query(`
-            SELECT u.*, s.school_name, s.principal_email
+            SELECT u.*, s.school_name, s.principal_email, k.name AS key_name
             FROM uploads u
             LEFT JOIN schools s ON u.school_id = s.school_id
+            LEFT JOIN answer_keys k ON u.key_id = k.key_id
             ${where}
             ORDER BY u.uploaded_at DESC, u.upload_id DESC
         `, schoolId ? [schoolId] : []);
@@ -239,9 +283,10 @@ const db = {
 
     async getUpload(uploadId) {
         const rows = await this.query(`
-            SELECT u.*, s.school_name, s.principal_email, s.district
+            SELECT u.*, s.school_name, s.principal_email, s.district, k.name AS key_name
             FROM uploads u
             LEFT JOIN schools s ON u.school_id = s.school_id
+            LEFT JOIN answer_keys k ON u.key_id = k.key_id
             WHERE u.upload_id = ?
         `, [uploadId]);
         return rows[0];
@@ -261,7 +306,17 @@ const db = {
         return result.changes === 1;
     },
 
-    // Records whether the principal's email could be handed to n8n
+    // An approved upload becomes COMPLETED once its report has been emailed to the principal.
+    // reviewed_by stays the admin who approved it.
+    async markUploadDelivered(uploadId) {
+        const result = await this.query(
+            "UPDATE uploads SET status = 'COMPLETED', delivered_at = CURRENT_TIMESTAMP WHERE upload_id = ? AND status = 'APPROVED'",
+            [uploadId]
+        );
+        return result.changes === 1;
+    },
+
+    // Records whether the principal's email was sent
     async setEmailStatus(uploadId, status, error = null) {
         return await this.query(
             'UPDATE uploads SET email_status = ?, email_error = ?, email_attempted_at = CURRENT_TIMESTAMP WHERE upload_id = ?',
@@ -273,6 +328,22 @@ const db = {
         return await this.query('SELECT * FROM students WHERE upload_id = ? ORDER BY student_id', [uploadId]);
     },
 
+    // For the comparison on a report card: the latest approved upload of every other school
+    // that took the same test, with its students
+    async getPeerResults(keyId, excludeSchoolId) {
+        const uploads = await this.query(`
+            SELECT u.school_id, MAX(u.upload_id) AS upload_id
+            FROM uploads u
+            WHERE u.key_id = ? AND u.school_id != ? AND u.status IN ('APPROVED', 'COMPLETED')
+            GROUP BY u.school_id
+        `, [keyId, excludeSchoolId]);
+        const peers = [];
+        for (const u of uploads) {
+            peers.push({ school_id: u.school_id, students: await this.getStudentsByUpload(u.upload_id) });
+        }
+        return peers;
+    },
+
     async getStudentsBySchool(schoolId) {
         return await this.query('SELECT * FROM students WHERE school_id = ? ORDER BY created_at DESC', [schoolId]);
     },
@@ -280,6 +351,38 @@ const db = {
     // Students are deleted with it (ON DELETE CASCADE)
     async deleteUpload(uploadId) {
         return await this.query('DELETE FROM uploads WHERE upload_id = ?', [uploadId]);
+    },
+
+    // ---------- Answer keys ----------
+
+    async createAnswerKey({ name, class_name, file_name, questions, uploaded_by }) {
+        const result = await this.query(
+            'INSERT INTO answer_keys (name, class_name, file_name, questions, uploaded_by) VALUES (?, ?, ?, ?, ?)',
+            [name, class_name || null, file_name, JSON.stringify(questions), uploaded_by]
+        );
+        return result.insertId;
+    },
+
+    // Keys with their questions parsed, newest first, and how many uploads use each
+    async listAnswerKeys() {
+        const rows = await this.query(`
+            SELECT k.*, (SELECT COUNT(*) FROM uploads u WHERE u.key_id = k.key_id) AS upload_count
+            FROM answer_keys k
+            ORDER BY k.uploaded_at DESC, k.key_id DESC
+        `);
+        return rows.map(parseKey);
+    },
+
+    async getAnswerKey(keyId) {
+        const rows = await this.query(`
+            SELECT k.*, (SELECT COUNT(*) FROM uploads u WHERE u.key_id = k.key_id) AS upload_count
+            FROM answer_keys k WHERE k.key_id = ?
+        `, [keyId]);
+        return rows[0] ? parseKey(rows[0]) : undefined;
+    },
+
+    async deleteAnswerKey(keyId) {
+        return await this.query('DELETE FROM answer_keys WHERE key_id = ?', [keyId]);
     },
 
     // ---------- Users ----------
@@ -306,6 +409,12 @@ const db = {
         return await this.query('SELECT user_id, username, role, school_id, created_at FROM users ORDER BY role, username');
     }
 };
+
+function parseKey(row) {
+    let questions = [];
+    try { questions = JSON.parse(row.questions); } catch { /* left empty */ }
+    return { ...row, questions };
+}
 
 // Closes the connection (used by tests and scripts; the server keeps it open)
 async function closeDatabase() {

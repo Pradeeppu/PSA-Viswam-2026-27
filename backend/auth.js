@@ -15,15 +15,13 @@ if (!JWT_SECRET || JWT_SECRET.length < 32) {
 const JWT_ALGORITHM = 'HS256';
 const SESSION_TTL = process.env.SESSION_TTL || '8h';
 const DOWNLOAD_LINK_TTL = process.env.DOWNLOAD_LINK_TTL || '7d';
-const CALLBACK_TTL = process.env.CALLBACK_TTL || '2d';
 const RENDER_TTL = '5m';
 
 // Token types. Every token carries `typ` so one kind can never be used as another.
 const TOKEN = {
     SESSION: 'session',   // logged-in user (admin or school)
     RENDER: 'render',     // headless Chrome reading one upload's report data
-    DOWNLOAD: 'download', // link in the principal's email for one PDF
-    CALLBACK: 'callback'  // n8n marking one upload COMPLETED
+    DOWNLOAD: 'download'  // link in the principal's email for one PDF
 };
 
 // ============================================
@@ -85,7 +83,6 @@ const issueSessionToken = (user) => sign({
 const issueUploadToken = (type, uploadId, ttl) => sign({ typ: type, upload_id: Number(uploadId) }, ttl);
 const issueRenderToken = (uploadId) => issueUploadToken(TOKEN.RENDER, uploadId, RENDER_TTL);
 const issueDownloadToken = (uploadId) => issueUploadToken(TOKEN.DOWNLOAD, uploadId, DOWNLOAD_LINK_TTL);
-const issueCallbackToken = (uploadId) => issueUploadToken(TOKEN.CALLBACK, uploadId, CALLBACK_TTL);
 
 // True if `token` is a valid token of `type` scoped to exactly this upload.
 function verifyUploadToken(token, type, uploadId) {
@@ -143,7 +140,6 @@ module.exports = {
     issueSessionToken,
     issueRenderToken,
     issueDownloadToken,
-    issueCallbackToken,
     verifyUploadToken,
     bearerToken,
     attachUser,

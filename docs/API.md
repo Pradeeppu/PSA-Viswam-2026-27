@@ -11,14 +11,15 @@ Authorization: Bearer <token>
 ```
 
 Tokens last 8 hours (`SESSION_TTL`). A missing or expired token gives **401**; a logged-in user without the right role gets **403**.
-A school account asking for another school's upload gets **404**, as if it didn't exist.
+A school account asking for another school's upload, or one of its own that is not approved yet, gets **404**, as if it
+didn't exist.
 
 Errors always look like `{ "error": "message" }`. Upload validation errors also include `"details": ["Row 3: ...", ...]`.
 
 | Who | Can |
 |---|---|
 | **admin** | Everything |
-| **school** | Upload for its own school; see its own school, uploads, report data and PDFs |
+| **school** | See its own school and its own **approved** uploads, report data and PDFs. Schools do not upload. |
 
 ---
 
@@ -44,16 +45,8 @@ Limited to 10 attempts per 15 minutes per IP.
 
 ### `GET /generated-reports/report_<id>.pdf`
 Downloads a report PDF. You need one of:
-- a session token for an admin or that upload's school, or
+- a session token for an admin, or for that upload's school once the upload is approved, or
 - `?token=…`: the signed link sent to the principal, valid for that one PDF for 7 days (`DOWNLOAD_LINK_TTL`).
-
-### `POST /api/complete-upload`
-Called by n8n after emailing the principal. It moves the upload from APPROVED to COMPLETED.
-```json
-{ "upload_id": 12, "callback_token": "<from the approval webhook>" }
-```
-- **401** if the token is missing, invalid or for another upload.
-- **409** if the upload is not APPROVED.
 
 ---
 
@@ -63,16 +56,57 @@ Called by n8n after emailing the principal. It moves the upload from APPROVED to
 The current user.
 
 ### `GET /api/schools`
-`{ "success": true, "schools": [{ "school_id", "school_name", "district" }] }`. School accounts get only their own school.
+`{ "success": true, "schools": [{ "school_id", "school_name", "district" }] }`. School accounts get only their own school;
+admins also get `principal_email` and `created_at`.
+
+### `GET /api/uploads`
+Uploads, newest first; school accounts get only their own approved (`APPROVED`/`COMPLETED`) ones. Each upload has:
+- `upload_id`, `school_id`, `school_name`, `file_name`, `total_students`
+- `status`: `PENDING` | `APPROVED` | `REJECTED` | `COMPLETED`
+- `uploaded_by`, `uploaded_at`, `reviewed_by`, `reviewed_at`
+- `notes`: the rejection reason
+- `key_id`, `key_name`: the test the upload was marked with (null for score files)
+- `email_status`: `NOT_SENT` | `SENT` | `FAILED` | `SKIPPED`
+- `email_error`, `email_attempted_at`
+- `delivered_at`: when the report card was emailed to the principal (null until then)
+
+Times are UTC ISO strings (`2026-12-14T06:30:00Z`).
+
+### `GET /api/upload/:id`
+`{ "success": true, "upload": {…}, "students": [{ "student_name", "class", "roll_number", "response_data" }] }`
+
+### `GET /api/report-data/:id`
+The numbers the report card is built from, worked out by `backend/report-stats.js`: `{ "success": true, "report": {…} }`.
+The `report` holds `school`, `test`, `participation` (`listed`, `assessed`, `absent`), `overall` (`mean`, `median`,
+`highest`, `band`, and the count per band), `subjects` (average, median, NSF average, best and weakest question),
+`questions` (% correct, % blank, the most chosen wrong answer, `strength`/`focus` tag, `misunderstood`), `strengths`,
+`focus`, `classes`, `benchmark` (null unless at least 3 schools' results for the test are approved), `findings`
+(sentences for the first page) and `students` (sorted by class and roll number; absent students have `absent: true`
+and no scores). For score files without a test, only the subject averages, bands and students are filled in.
+
+### `GET /api/answer-keys`
+The tests, newest first:
+`{ "answer_keys": [{ "key_id", "name", "class_name", "question_count", "subjects": ["Math", …], "uploaded_at" }] }`.
+Admins also get `questions` (with correct answers), `upload_count`, `file_name` and `uploaded_by`.
+
+### `GET /api/answer-keys/:id/template`
+The answer sheet for that test (`.xlsx`), built from the key. It contains the question codes and skills, never the
+correct answers.
+
+---
+
+## Admin only
 
 ### `POST /api/upload`
 `multipart/form-data`:
 - `file`: `.xlsx` or `.xls`, up to 10 MB (`MAX_FILE_SIZE`).
-- `school_id`: admins only. School accounts always upload for their own school.
+- `school_id`: the school the answers are for (required).
+- `key_id`: the test (answer key) the file answers. The file then holds option letters and is marked with the key.
+  Without it, the file must already contain scores.
 
 The file is checked row by row (see the README for the rules). On success:
 ```json
-{ "success": true, "upload_id": 12, "total_students": 40, "status": "PENDING", "warnings": [] }
+{ "success": true, "message": "Uploaded 40 students for Green Valley High School", "upload_id": 12, "total_students": 40, "status": "PENDING", "warnings": [] }
 ```
 On problems, **400**:
 ```json
@@ -82,51 +116,67 @@ On problems, **400**:
 }
 ```
 
-### `GET /api/uploads`
-Uploads, newest first; school accounts get only their own. Each upload has:
-- `upload_id`, `school_id`, `school_name`, `file_name`, `total_students`
-- `status`: `PENDING` | `APPROVED` | `REJECTED` | `COMPLETED`
-- `uploaded_by`, `uploaded_at`, `reviewed_by`, `reviewed_at`
-- `notes`: the rejection reason, shown to the school
-- `email_status`: `NOT_SENT` | `SENT` | `FAILED` | `SKIPPED`
-- `email_error`, `email_attempted_at`
+### `POST /api/schools`
+```json
+{ "school_id": "SCH004", "school_name": "Lakeview School", "principal_email": "principal@example.org", "district": "optional" }
+```
+The ID is 2–20 letters, numbers, dashes or underscores (stored in capitals). **400** with `details` if a field is wrong,
+**409** if the ID is taken. → **201** `{ "success": true, "school": {…} }`
 
-Times are UTC ISO strings (`2026-12-14T06:30:00Z`).
+### `PUT /api/schools/:id`
+`{ "school_name", "principal_email", "district" }`: changes a school (the ID stays). **404** if there is no such school.
 
-### `GET /api/upload/:id`
-`{ "success": true, "upload": {…}, "students": [{ "student_name", "class", "roll_number", "response_data" }] }`
-
-### `GET /api/report-data/:id`
-The data the PDF is built from:
+### `GET /api/delivery-status?key_id=1`
+One row per school for that test (leave out `key_id` to count any upload):
 ```json
 {
-  "success": true,
-  "school_name": "…", "district": "…", "total_students": 40, "report_date": "14 Dec 2026",
-  "subject_columns": ["Maths", "Science"],
-  "identity_columns": ["student_name", "class", "roll_number"],
-  "students": [{ "student_name": "…", "response_data": { "Maths": 40, … } }]
+  "success": true, "key_id": 1, "total": 30,
+  "counts": { "DELIVERED": 12, "NOT_EMAILED": 1, "WAITING": 3, "NOT_UPLOADED": 14 },
+  "schools": [{
+    "school_id": "SCH001", "school_name": "…", "district": "…", "principal_email": "…",
+    "state": "DELIVERED", "upload_id": 12, "test_name": "…", "total_students": 40,
+    "uploaded_at": "…", "approved_at": "…", "delivered_at": "2026-12-14T06:30:00Z",
+    "email_status": "SENT", "email_error": null, "newer_waiting": false, "last_rejected_at": null
+  }]
 }
 ```
-`subject_columns` lists the only columns that are averaged.
+`state` is `DELIVERED` (report card emailed), `NOT_EMAILED` (approved, email failed or off), `WAITING` (uploaded, not
+yet approved) or `NOT_UPLOADED`. Delivered schools come first, most recent first.
 
----
+### `POST /api/upload/:id/preview`
+Makes the report card PDF for a **PENDING** upload so it can be checked before approval; then download it from
+`/generated-reports/report_<id>.pdf`. **409** for uploads that are no longer pending.
 
-## Admin only
+### `GET /api/templates/answer-key`
+The answer key template (`.xlsx`).
+
+### `POST /api/answer-keys`
+`multipart/form-data`: `file` (the filled answer key), `name` (test name, required, max 100), `class_name` (optional).
+Reads the "Answer Key" sheet (or the first sheet). On problems, **400** with `details` listing the rows to fix.
+On success, `{ "success": true, "answer_key": {…} }`. The uploaded file is not kept.
+
+### `GET /api/answer-keys/:id`
+One key with its questions and correct answers.
+
+### `DELETE /api/answer-keys/:id`
+Deletes a key. **409** if uploads were marked with it.
 
 ### `POST /api/approve-upload`
 ```json
 { "upload_id": 12, "status": "APPROVED", "notes": "optional, max 500 characters" }
 ```
 - Only **PENDING** uploads can be approved or rejected; anything else gives **409**.
-- **REJECTED**: `notes` is the reason the school sees.
-- **APPROVED**: the PDF is generated first; if that fails, the upload stays PENDING. Then the report is handed to n8n to email:
+- **REJECTED**: `notes` is the reason, kept with the upload.
+- **APPROVED**: the PDF is generated first; if that fails, the upload stays PENDING. Then the PDF is emailed to the
+  principal, and once the email has gone the upload becomes **COMPLETED**:
   ```json
-  { "success": true, "status": "APPROVED", "email_status": "SENT", "warning": null }
+  { "success": true, "status": "COMPLETED", "email_status": "SENT", "warning": null }
   ```
-  If n8n is unreachable, `email_status` is `FAILED` (or `SKIPPED` when n8n isn't configured), and `warning` explains what happened.
+  If the email fails, the upload stays `APPROVED` with `email_status` `FAILED` (or `SKIPPED` when email isn't set up), and
+  `warning` says why (for example, Gmail refused the app password).
 
 ### `POST /api/upload/:id/resend-email`
-Retries the email for an **APPROVED** upload, with fresh links and tokens. Returns `email_status` and `warning` like an approval.
+Retries the email for an **APPROVED** upload. Returns `email_status` and `warning` like an approval; **409** once it is COMPLETED.
 
 ### `DELETE /api/upload/:id`
 Deletes the upload, its student rows, the Excel file and the PDF.

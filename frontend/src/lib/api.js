@@ -49,18 +49,32 @@ api.interceptors.response.use(
     }
 );
 
+function saveBlob(blob, fileName) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 // Downloads a generated report PDF using the logged-in session
 export async function downloadReport(uploadId) {
     const response = await axios.get(`${API_BASE}/generated-reports/report_${uploadId}.pdf`, {
         headers: { Authorization: `Bearer ${session.token}` },
         responseType: 'blob'
     });
-    const url = URL.createObjectURL(response.data);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `Report_Card_${uploadId}.pdf`;
-    link.click();
-    URL.revokeObjectURL(url);
+    saveBlob(response.data, `Report_Card_${uploadId}.pdf`);
+}
+
+// Downloads an Excel template from the API (e.g. '/templates/answer-key'), named as the server says
+export async function downloadTemplate(apiPath, fallbackName) {
+    const response = await api.get(apiPath, { responseType: 'blob' });
+    const disposition = response.headers['content-disposition'] || '';
+    const match = /filename="([^"]+)"/.exec(disposition);
+    saveBlob(response.data, match ? match[1] : fallbackName);
 }
 
 // Server error as a message plus an optional list of details (e.g. problems found in an Excel file)

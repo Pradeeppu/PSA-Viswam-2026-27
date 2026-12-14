@@ -22,8 +22,9 @@ const OTHER_NON_SUBJECT = ['s no', 'sl no', 'sno', 'serial no', 'serial number',
 
 const NON_SUBJECT = new Set([...Object.values(COLUMN_ALIASES).flat(), ...OTHER_NON_SUBJECT]);
 
-// The row some templates put under the header, where ROLL NO says "Question ID"
-const isMetadataRow = (row, rollKey) => rollKey && String(row[rollKey] ?? '').trim().toLowerCase() === 'question id';
+// The row templates put under the header (question codes or skills), where ROLL NO says "Question ID" or "Skill"
+const METADATA_MARKERS = new Set(['question id', 'skill', 'skills']);
+const isMetadataRow = (row, rollKey) => rollKey && METADATA_MARKERS.has(String(row[rollKey] ?? '').trim().toLowerCase());
 
 function findColumn(headers, kind) {
     const wanted = COLUMN_ALIASES[kind];
@@ -45,9 +46,10 @@ function subjectColumns(rows) {
 /**
  * @param {object[]} rawRows rows from xlsx.utils.sheet_to_json (header row = Excel row 1)
  * @param {string} schoolId the school this upload is for
- * @returns {{ errors: string[], warnings: string[], students: object[] }}
+ * @param {{ checkScores?: boolean }} options checkScores=false when answers are marked against an answer key instead
+ * @returns {{ errors: string[], warnings: string[], students: object[], rows: {row, excelRow}[], cols: object }}
  */
-function validateRows(rawRows, schoolId) {
+function validateRows(rawRows, schoolId, { checkScores = true } = {}) {
     const errors = [];
     const warnings = [];
 
@@ -59,22 +61,27 @@ function validateRows(rawRows, schoolId) {
         school: findColumn(headers, 'school')
     };
 
-    // Keep the Excel row number (header is row 1) for error messages
+    // Keep the Excel row number (header is row 1) for error messages.
+    // Skip the Question ID row, and rows where every cell is empty (e.g. template rows
+    // below the last student whose formulas give "").
     const rows = rawRows
         .map((row, i) => ({ row, excelRow: (row.__rowNum__ ?? i + 1) + 1 }))
-        .filter(({ row }) => !isMetadataRow(row, cols.roll));
+        .filter(({ row }) => !isMetadataRow(row, cols.roll))
+        .filter(({ row }) => !Object.values(row).every(isBlank));
 
     if (rows.length === 0) {
-        return { errors: ['The file has no student rows.'], warnings, students: [] };
+        return { errors: ['The file has no student rows.'], warnings, students: [], rows, cols };
     }
     if (rows.length > MAX_ROWS) {
-        return { errors: [`The file has ${rows.length} rows; the limit is ${MAX_ROWS}. Please split it into smaller files.`], warnings, students: [] };
+        return { errors: [`The file has ${rows.length} rows; the limit is ${MAX_ROWS}. Please split it into smaller files.`], warnings, students: [], rows, cols };
     }
     if (!cols.name && !cols.roll) {
         return {
             errors: [`Could not find a student name or roll number column. Use a column called "student_name" or "roll_number" (found: ${headers.slice(0, 10).join(', ') || 'no columns'}).`],
             warnings,
-            students: []
+            students: [],
+            rows,
+            cols
         };
     }
     if (!cols.name) warnings.push('No student name column found; students will be identified by roll number only.');
@@ -103,19 +110,18 @@ function validateRows(rawRows, schoolId) {
         }
     }
 
-    const subjects = subjectColumns(rows.map(r => r.row));
-    if (subjects.length === 0) {
-        warnings.push('No columns with numeric scores were found, so the report summary will be empty.');
-    }
-    for (const col of subjects) {
-        const negative = rows.find(({ row }) => isNumeric(row[col]) && Number(row[col]) < 0);
-        if (negative) errors.push(`Row ${negative.excelRow}: "${col}" has a negative score (${negative.row[col]}).`);
+    if (checkScores) {
+        const subjects = subjectColumns(rows.map(r => r.row));
+        if (subjects.length === 0) {
+            warnings.push('No columns with numeric scores were found, so the report summary will be empty.');
+        }
+        for (const col of subjects) {
+            const negative = rows.find(({ row }) => isNumeric(row[col]) && Number(row[col]) < 0);
+            if (negative) errors.push(`Row ${negative.excelRow}: "${col}" has a negative score (${negative.row[col]}).`);
+        }
     }
 
-    if (errors.length > MAX_ERRORS_SHOWN) {
-        const more = errors.length - MAX_ERRORS_SHOWN;
-        errors.splice(MAX_ERRORS_SHOWN, errors.length, `...and ${more} more problem${more === 1 ? '' : 's'}.`);
-    }
+    capErrors(errors);
 
     const students = rows.map(({ row }) => ({
         student_name: cols.name ? String(row[cols.name] ?? '').trim() : '',
@@ -124,7 +130,16 @@ function validateRows(rawRows, schoolId) {
         response_data: row
     }));
 
-    return { errors, warnings, students };
+    return { errors, warnings, students, rows, cols };
+}
+
+// Shows at most MAX_ERRORS_SHOWN problems, plus a count of the rest
+function capErrors(errors) {
+    if (errors.length > MAX_ERRORS_SHOWN) {
+        const more = errors.length - MAX_ERRORS_SHOWN;
+        errors.splice(MAX_ERRORS_SHOWN, errors.length, `...and ${more} more problem${more === 1 ? '' : 's'}.`);
+    }
+    return errors;
 }
 
 // Name / class / roll / school columns, which the report shows separately at the top of each student page
@@ -134,4 +149,4 @@ function identityColumns(rows) {
     return headers.filter(h => identity.has(normalize(h)));
 }
 
-module.exports = { validateRows, subjectColumns, identityColumns, normalize, NON_SUBJECT };
+module.exports = { validateRows, subjectColumns, identityColumns, normalize, isBlank, capErrors, NON_SUBJECT };

@@ -1,8 +1,8 @@
 // End-to-end API tests: run with `npm test` from backend/.
-// Uses a temporary database and folders and a fake n8n server; never touches real data.
+// Uses a temporary database and folders and a fake mail server; never touches real data.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const http = require('node:http');
+const net = require('node:net');
 const os = require('node:os');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -21,22 +21,79 @@ Object.assign(process.env, {
     REPORTS_DIR: path.join(TMP, 'reports'),
     JWT_SECRET: crypto.randomBytes(48).toString('hex'),
     LOGIN_RATE_LIMIT: '1000',
-    N8N_WEBHOOK_SECRET: '',
     TRUST_PROXY: '',
-    ADMIN_EMAIL: 'admin@example.org'
+    ADMIN_EMAIL: 'admin@example.org',
+    SMTP_HOST: '127.0.0.1',
+    SMTP_SECURE: 'false',
+    SMTP_USER: 'reports@example.org',
+    SMTP_PASS: 'abcd efgh ijkl mnop',
+    FRONTEND_URL: 'http://localhost:5173'
 });
 
-// ---------- Fake n8n ----------
-const n8n = { received: [], fail: false };
-const n8nServer = http.createServer((req, res) => {
-    let body = '';
-    req.on('data', c => { body += c; });
-    req.on('end', () => {
-        n8n.received.push({ path: req.url, body: JSON.parse(body || '{}') });
-        res.writeHead(n8n.fail ? 500 : 200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: !n8n.fail }));
+// ---------- Fake mail server (speaks just enough SMTP for Nodemailer) ----------
+const smtp = { messages: [], logins: [], fail: false, badLogin: false };
+const smtpServer = net.createServer(socket => {
+    let buffer = '';
+    let inData = false;
+    let message = { from: null, to: [], data: '' };
+    const reply = (line) => socket.write(line + '\r\n');
+    reply('220 fake-smtp ready');
+    socket.on('error', () => {});
+    socket.on('data', chunk => {
+        buffer += chunk.toString('latin1');
+        let end;
+        while ((end = buffer.indexOf('\r\n')) !== -1) {
+            const line = buffer.slice(0, end);
+            buffer = buffer.slice(end + 2);
+            if (inData) {
+                if (line === '.') {
+                    inData = false;
+                    smtp.messages.push(message);
+                    message = { from: null, to: [], data: '' };
+                    reply('250 2.0.0 queued');
+                } else {
+                    message.data += (line.startsWith('..') ? line.slice(1) : line) + '\r\n';
+                }
+                continue;
+            }
+            const cmd = line.split(' ')[0].toUpperCase();
+            if (cmd === 'EHLO' || cmd === 'HELO') reply('250-fake-smtp\r\n250-AUTH PLAIN\r\n250 8BITMIME');
+            else if (cmd === 'AUTH') {
+                const [, user, pass] = Buffer.from(line.split(' ')[2] || '', 'base64').toString().split('\0');
+                smtp.logins.push({ user, pass });
+                reply(smtp.badLogin ? '535 5.7.8 Username and Password not accepted' : '235 2.7.0 Accepted');
+            } else if (cmd === 'MAIL') {
+                message.from = line;
+                reply(smtp.fail ? '451 4.3.0 Mail server temporarily unavailable' : '250 OK');
+            } else if (cmd === 'RCPT') { message.to.push(line.replace(/^RCPT TO:<|>.*$/gi, '')); reply('250 OK'); }
+            else if (cmd === 'DATA') { inData = true; reply('354 go ahead'); }
+            else if (cmd === 'QUIT') { reply('221 bye'); socket.end(); }
+            else reply('250 OK');
+        }
     });
 });
+
+// Undoes the quoted-printable encoding Nodemailer uses for text and HTML parts
+const decodeQP = (text) => text.replace(/=\r\n/g, '').replace(/=([0-9A-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+
+async function waitForMail(match, timeoutMs = 15000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+        const found = smtp.messages.find(match);
+        if (found) return found;
+        await new Promise(r => setTimeout(r, 50));
+    }
+    throw new Error('Expected email did not arrive');
+}
+
+// The bytes of the first PDF attached to a raw message
+function pdfAttachment(raw) {
+    const at = raw.indexOf('Content-Type: application/pdf');
+    if (at === -1) return null;
+    const bodyStart = raw.indexOf('\r\n\r\n', at) + 4;
+    const bodyEnd = raw.indexOf('\r\n--', bodyStart);
+    return Buffer.from(raw.slice(bodyStart, bodyEnd).replace(/\s+/g, ''), 'base64');
+}
 
 let server;
 let xlsx;
@@ -61,12 +118,33 @@ async function call(method, urlPath, { token, body, form } = {}) {
     return { status: res.status, json, text, headers: res.headers };
 }
 
-function uploadFile(token, buffer, { name = 'data.xlsx', schoolId } = {}) {
+// Uploads are made by NSF admins; the school defaults to SCH001
+function uploadFile(token, buffer, { name = 'data.xlsx', schoolId = 'SCH001', keyId } = {}) {
     const form = new FormData();
     form.append('file', new Blob([buffer]), name);
     if (schoolId) form.append('school_id', schoolId);
+    if (keyId) form.append('key_id', String(keyId));
     return call('POST', '/api/upload', { token, form });
 }
+
+function uploadKey(token, buffer, { name = 'Grade 7 test', className = '7' } = {}) {
+    const form = new FormData();
+    form.append('file', new Blob([buffer]), 'key.xlsx');
+    form.append('name', name);
+    form.append('class_name', className);
+    return call('POST', '/api/answer-keys', { token, form });
+}
+
+async function download(token, urlPath) {
+    const res = await fetch(BASE + urlPath, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    return { status: res.status, type: res.headers.get('content-type'), disposition: res.headers.get('content-disposition'), buffer: Buffer.from(await res.arrayBuffer()) };
+}
+
+const keyRows = [
+    { 'Question ID': 'M1', Subject: 'Math', 'Skill / question': 'Adding fractions', 'Correct answer': 'B', Marks: 1 },
+    { 'Question ID': 'M2', Subject: 'Math', 'Skill / question': 'Area of a rectangle', 'Correct answer': 'C', Marks: 2 },
+    { 'Question ID': 'S1', Subject: 'Science', 'Skill / question': 'Parts of a plant', 'Correct answer': 'A/D', Marks: 1 }
+];
 
 const login = async (username, password) => (await call('POST', '/api/auth/login', { body: { username, password } })).json?.token;
 
@@ -77,10 +155,8 @@ const goodRows = [
 
 // ---------- Setup ----------
 before(async () => {
-    await new Promise(r => n8nServer.listen(0, '127.0.0.1', r));
-    const n8nUrl = `http://127.0.0.1:${n8nServer.address().port}`;
-    process.env.N8N_WEBHOOK_UPLOAD_NOTIFICATION = `${n8nUrl}/webhook/new-upload`;
-    process.env.N8N_WEBHOOK_APPROVAL_TRIGGER = `${n8nUrl}/webhook/upload-approved`;
+    await new Promise(r => smtpServer.listen(0, '127.0.0.1', r));
+    process.env.SMTP_PORT = String(smtpServer.address().port);
 
     const app = require('../server');
     const { db, testConnection } = require('../db');
@@ -104,7 +180,8 @@ before(async () => {
 after(async () => {
     await generatePDF.closeBrowser();
     await new Promise(r => server.close(r));
-    await new Promise(r => n8nServer.close(r));
+    require('../mailer').close();
+    await new Promise(r => smtpServer.close(r));
     await require('../db').closeDatabase();
     fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 });
@@ -121,7 +198,8 @@ test('every data endpoint needs a login', async () => {
     for (const [method, p, body] of [
         ['GET', '/api/uploads'], ['GET', '/api/schools'], ['GET', '/api/upload/1'], ['GET', '/api/report-data/1'],
         ['POST', '/api/approve-upload', { upload_id: 1, status: 'APPROVED' }], ['DELETE', '/api/upload/1'],
-        ['POST', '/api/uploads/bulk-delete', { upload_ids: [1] }], ['GET', '/api/users'], ['POST', '/api/upload/1/resend-email']
+        ['POST', '/api/uploads/bulk-delete', { upload_ids: [1] }], ['GET', '/api/users'], ['POST', '/api/upload/1/resend-email'],
+        ['GET', '/api/delivery-status'], ['POST', '/api/schools', {}], ['PUT', '/api/schools/SCH001', {}], ['POST', '/api/upload/1/preview']
     ]) {
         assert.equal((await call(method, p, { body })).status, 401, `${method} ${p}`);
     }
@@ -140,22 +218,32 @@ test('school accounts cannot use admin actions', async () => {
     assert.equal((await call('POST', '/api/users', { token: tokens.s1, body: { username: 'evil', password: 'x'.repeat(20), role: 'admin' } })).status, 403);
 });
 
-test('schools only see and upload for their own school', async () => {
-    const up = await uploadFile(tokens.s1, excel(goodRows), { schoolId: 'SCH002' }); // tries another school
+test('schools cannot upload, and only see their own approved reports', async () => {
+    assert.equal((await uploadFile(tokens.s1, excel(goodRows))).status, 403);
+
+    const up = await uploadFile(tokens.admin, excel(goodRows));
     assert.equal(up.status, 200, up.text);
     const id = up.json.upload_id;
+    const asAdmin = await call('GET', `/api/upload/${id}`, { token: tokens.admin });
+    assert.equal(asAdmin.json.upload.school_id, 'SCH001');
+    assert.equal(asAdmin.json.upload.uploaded_by, 'admin1');
+    assert.ok(!('file_path' in asAdmin.json.upload));
 
-    const mine = await call('GET', `/api/upload/${id}`, { token: tokens.s1 });
-    assert.equal(mine.json.upload.school_id, 'SCH001');
-    assert.equal(mine.json.upload.uploaded_by, 'school1');
-    assert.ok(!('file_path' in mine.json.upload));
-
+    // Not approved yet: invisible to the school itself, and always to other schools
+    assert.equal((await call('GET', `/api/upload/${id}`, { token: tokens.s1 })).status, 404);
+    assert.equal((await call('GET', `/api/report-data/${id}`, { token: tokens.s1 })).status, 404);
+    assert.ok(!(await call('GET', '/api/uploads', { token: tokens.s1 })).json.uploads.some(u => u.upload_id === id));
     assert.equal((await call('GET', `/api/upload/${id}`, { token: tokens.s2 })).status, 404);
-    assert.equal((await call('GET', `/api/report-data/${id}`, { token: tokens.s2 })).status, 404);
     const list = await call('GET', '/api/uploads', { token: tokens.s2 });
     assert.ok(list.json.uploads.every(u => u.school_id === 'SCH002'));
+
+    // School accounts see only their own school's name, not the list with emails
     const schools = await call('GET', '/api/schools', { token: tokens.s2 });
     assert.deepEqual(schools.json.schools.map(s => s.school_id), ['SCH002']);
+    assert.equal(schools.json.schools[0].principal_email, undefined);
+    assert.equal((await call('POST', '/api/schools', { token: tokens.s1, body: {} })).status, 403);
+    assert.equal((await call('GET', '/api/delivery-status', { token: tokens.s1 })).status, 403);
+    assert.equal((await call('POST', `/api/upload/${id}/preview`, { token: tokens.s1 })).status, 403);
 });
 
 // ---------- Upload validation ----------
@@ -169,12 +257,12 @@ test('files with problems are rejected with a list of rows to fix', async () => 
         [[{ student_name: 'A', roll_number: '1', Maths: -5 }], /negative score/]
     ];
     for (const [rows, expected] of cases) {
-        const r = await uploadFile(tokens.s1, excel(rows));
+        const r = await uploadFile(tokens.admin, excel(rows));
         assert.equal(r.status, 400, JSON.stringify(rows));
         assert.match(r.json.details.join(' | '), expected);
     }
     // Same roll number in different classes is fine
-    const ok = await uploadFile(tokens.s1, excel([
+    const ok = await uploadFile(tokens.admin, excel([
         { student_name: 'A', class: '6', roll_number: '1', Maths: 5 },
         { student_name: 'B', class: '7', roll_number: '1', Maths: 6 }
     ]));
@@ -183,76 +271,230 @@ test('files with problems are rejected with a list of rows to fix', async () => 
 
 test('non-Excel content and unknown schools are refused without leaving files', async () => {
     const before = fs.readdirSync(process.env.UPLOAD_DIR).length;
-    assert.equal((await uploadFile(tokens.s1, Buffer.from('not excel'), { name: 'x.xlsx' })).status, 400);
-    assert.equal((await uploadFile(tokens.s1, excel(goodRows), { name: 'x.csv' })).status, 400);
+    assert.equal((await uploadFile(tokens.admin, Buffer.from('not excel'), { name: 'x.xlsx' })).status, 400);
+    assert.equal((await uploadFile(tokens.admin, excel(goodRows), { name: 'x.csv' })).status, 400);
     assert.equal((await uploadFile(tokens.admin, excel(goodRows), { schoolId: 'NOPE' })).status, 404);
-    assert.equal((await uploadFile(tokens.s1, excel([{ foo: 1 }]))).status, 400);
+    assert.equal((await uploadFile(tokens.admin, excel([{ foo: 1 }]))).status, 400);
     assert.equal(fs.readdirSync(process.env.UPLOAD_DIR).length, before);
     for (const f of fs.readdirSync(process.env.UPLOAD_DIR)) assert.match(f, /^[0-9a-f-]{36}\.xlsx?$/);
 });
 
 test('uploads without scores succeed with a warning', async () => {
-    const r = await uploadFile(tokens.s1, excel([{ student_name: 'A', roll_number: '1', remarks: 'good' }]));
+    const r = await uploadFile(tokens.admin, excel([{ student_name: 'A', roll_number: '1', remarks: 'good' }]));
     assert.equal(r.status, 200);
     assert.match(r.json.warnings.join(' '), /No columns with numeric scores/);
 });
 
 test('report data averages only score columns, never roll numbers or class', async () => {
-    const up = await uploadFile(tokens.s1, excel(goodRows));
-    const data = await call('GET', `/api/report-data/${up.json.upload_id}`, { token: tokens.s1 });
-    assert.deepEqual(data.json.subject_columns.sort(), ['Maths', 'Science']);
-    assert.deepEqual(data.json.identity_columns.sort(), ['class', 'roll_number', 'student_name']);
+    const up = await uploadFile(tokens.admin, excel(goodRows));
+    const report = (await call('GET', `/api/report-data/${up.json.upload_id}`, { token: tokens.admin })).json.report;
+    assert.deepEqual(report.subjects.map(s => s.name).sort(), ['Maths', 'Science']);
+    assert.deepEqual(report.subjects.map(s => s.mean), [50, 80]);
+    // Overall: the mean of each student's subjects (55 and 75)
+    assert.equal(report.overall.mean, 65);
+    assert.deepEqual(report.students.map(s => s.roll), ['101', '205']);
+});
+
+test('template layout: Student Data sheet is used, Question ID row and empty formula rows are skipped', async () => {
+    const wb = xlsx.utils.book_new();
+    xlsx.utils.book_append_sheet(wb, xlsx.utils.aoa_to_sheet([['How to fill in this file']]), 'How to fill');
+    xlsx.utils.book_append_sheet(wb, xlsx.utils.aoa_to_sheet([
+        ['ROLL NO', 'NAME', 'CLASS', 'Math %', 'Q1', 'Q2'],
+        ['Question ID', 'Question codes: leave this row as it is', '', '', 'M1', 'M2'],
+        [1, 'Anitha K', '7-A', 50, 1, 0],
+        [1, 'Salma B', '7-B', 100, 1, 1],
+        ['', '', '', '', '', ''], // template row below the last student; its formula gives ""
+        ['', '', '', '', '', '']
+    ]), 'Student Data');
+    const up = await uploadFile(tokens.admin, xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' }));
+    assert.equal(up.status, 200, up.text);
+    assert.equal(up.json.total_students, 2);
+    assert.deepEqual(up.json.warnings, []);
+    const report = (await call('GET', `/api/report-data/${up.json.upload_id}`, { token: tokens.admin })).json.report;
+    assert.deepEqual(report.subjects.map(s => s.name).sort(), ['Math %', 'Q1', 'Q2']);
+});
+
+// ---------- Answer keys ----------
+
+test('answer key template: admins only, with the sample questions and instructions', async () => {
+    assert.equal((await download(tokens.s1, '/api/templates/answer-key')).status, 403);
+    const t = await download(tokens.admin, '/api/templates/answer-key');
+    assert.equal(t.status, 200);
+    assert.match(t.type, /spreadsheetml/);
+    const wb = xlsx.read(t.buffer);
+    assert.deepEqual(wb.SheetNames, ['Answer Key', 'How to fill']);
+    const rows = xlsx.utils.sheet_to_json(wb.Sheets['Answer Key']);
+    // 60 questions, 20 per subject
+    assert.equal(rows.length, 60);
+    for (const subject of ['Math', 'Science', 'English']) assert.equal(rows.filter(r => r.Subject === subject).length, 20);
+    assert.deepEqual(Object.keys(rows[0]), ['Question ID', 'Subject', 'Skill / question', 'Marks']);
+    // Uploaded as it is, it is refused: the correct answers are still empty
+    const up = await uploadKey(tokens.admin, t.buffer);
+    assert.equal(up.status, 400);
+    assert.match(up.json.details[0], /M1 has no correct answer/);
+});
+
+test('answer keys with problems are refused with a list of rows to fix', async () => {
+    const bad = [
+        { 'Question ID': 'M1', Subject: 'Math', 'Correct answer': 'B' },
+        { 'Question ID': 'm1', Subject: 'Math', 'Correct answer': 'Z' },
+        { 'Question ID': 'M3', Subject: '', 'Correct answer': 'A', Marks: -1 }
+    ];
+    const up = await uploadKey(tokens.admin, excel(bad));
+    assert.equal(up.status, 400);
+    const text = up.json.details.join('\n');
+    assert.match(text, /Question ID m1 already appears in row 2/);
+    assert.match(text, /"Z" must be A, B, C, D or E/);
+    assert.match(text, /M3 has no subject/);
+    assert.match(text, /M3 marks must be a number above 0/);
+    assert.equal((await uploadKey(tokens.admin, excel(keyRows), { name: '' })).status, 400);
+    assert.equal((await uploadKey(tokens.s1, excel(keyRows))).status, 403);
+});
+
+test('schools answer with options; the server marks them with the key', async () => {
+    const created = await uploadKey(tokens.admin, excel(keyRows));
+    assert.equal(created.status, 200, created.text);
+    const key = created.json.answer_key;
+    assert.equal(key.question_count, 3);
+    assert.deepEqual(key.subjects, ['Math', 'Science']);
+    // Saved, with a warning that NSF tests have 20 questions per subject
+    assert.match(created.json.warnings.join(' '), /20 questions per subject, but Math has 2, Science has 1/);
+
+    // Schools see the test but not its correct answers
+    const list = await call('GET', '/api/answer-keys', { token: tokens.s1 });
+    const seen = list.json.answer_keys.find(k => k.key_id === key.key_id);
+    assert.equal(seen.name, 'Grade 7 test');
+    assert.equal(seen.questions, undefined);
+    assert.equal((await call('GET', `/api/answer-keys/${key.key_id}`, { token: tokens.s1 })).status, 403);
+
+    // The school's template for this test: codes as headings, skills in row 2, no answers in it
+    const t = await download(tokens.s1, `/api/answer-keys/${key.key_id}/template`);
+    assert.equal(t.status, 200);
+    assert.match(t.disposition, /Grade 7 test - answer sheet\.xlsx/);
+    const wb = xlsx.read(t.buffer);
+    assert.deepEqual(wb.SheetNames, ['Student Data', 'How to fill']);
+    const sheet = wb.Sheets['Student Data'];
+    const top = xlsx.utils.sheet_to_json(sheet, { header: 1 }).slice(0, 2);
+    assert.deepEqual(top[0], ['ROLL NO', 'NAME', 'CLASS', 'M1', 'M2', 'S1']);
+    assert.equal(top[1][3], 'Math: Adding fractions');
+    assert.ok(!t.buffer.toString('latin1').includes('A/D'));
+
+    // Fill the downloaded template and upload it
+    xlsx.utils.sheet_add_aoa(sheet, [
+        [1, 'Anitha K', '7-A', 'b', 'C', 'D'],   // all right (S1 accepts A or D; lower case is fine)
+        [2, 'Ravi Teja', '7-A', 'A', 'C', ''],   // M1 wrong, M2 right (2 marks), S1 not answered
+        [1, 'Salma B', '7-B', '', '', '']        // nothing answered
+    ], { origin: 'A3' });
+    const up = await uploadFile(tokens.admin, xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' }), { keyId: key.key_id });
+    assert.equal(up.status, 200, up.text);
+    assert.equal(up.json.total_students, 3);
+    assert.match(up.json.warnings.join(' '), /1 student has no answers filled in \(row 5\); they are counted as absent/);
+
+    const stored = await call('GET', `/api/upload/${up.json.upload_id}`, { token: tokens.admin });
+    const [anitha, ravi, salma] = stored.json.students.map(s => JSON.parse(s.response_data));
+    assert.equal(anitha['Math %'], 100);
+    assert.equal(anitha['% Score'], 100);
+    assert.equal(ravi['Math %'], 66.7);
+    assert.equal(ravi['Science %'], 0);
+    assert.equal(ravi['% Score'], 50);
+    assert.equal(ravi['M1 · Adding fractions'], 0);
+    assert.equal(ravi['M2 · Area of a rectangle'], 100);
+    // A blank sheet is absent: no score, rather than 0
+    assert.equal(salma['% Score'], null);
+
+    // The report card: absent students are left out of every average
+    const report = (await call('GET', `/api/report-data/${up.json.upload_id}`, { token: tokens.admin })).json.report;
+    assert.equal(report.mode, 'key');
+    assert.deepEqual(report.participation, { listed: 3, assessed: 2, absent: 1 });
+    assert.equal(report.overall.mean, 75);
+    assert.deepEqual(report.subjects.map(s => [s.name, s.mean]), [['Math', 83.4], ['Science', 50]]);
+    const m1 = report.questions.find(q => q.code === 'M1');
+    assert.equal(m1.pct_correct, 50);
+    assert.deepEqual(m1.top_wrong, { option: 'A', pct: 50 });
+    assert.equal(report.students.find(s => s.name === 'Salma B').absent, true);
+    assert.equal(report.benchmark, null); // fewer than 3 schools took this test
+
+    const listed = (await call('GET', '/api/uploads', { token: tokens.admin })).json.uploads.find(u => u.upload_id === up.json.upload_id);
+    assert.equal(listed.key_name, 'Grade 7 test');
+
+    // Wrong options and missing columns are refused
+    const wrong = await uploadFile(tokens.admin, excel([{ 'ROLL NO': 1, NAME: 'A', CLASS: '7', M1: 'X', M2: 'C', S1: 'A' }]), { keyId: key.key_id });
+    assert.equal(wrong.status, 400);
+    assert.match(wrong.json.details[0], /Row 2: M1 has "X"; enter A, B, C or D/);
+    const missing = await uploadFile(tokens.admin, excel([{ 'ROLL NO': 1, NAME: 'A', M1: 'B' }]), { keyId: key.key_id });
+    assert.match(missing.json.details[0], /question columns are missing: M2, S1/);
+    assert.equal((await uploadFile(tokens.admin, excel(goodRows), { keyId: 99999 })).status, 404);
+
+    // A question nobody answered is still a column that is present, not a missing one
+    const aoa = (rows) => { const b = xlsx.utils.book_new(); xlsx.utils.book_append_sheet(b, xlsx.utils.aoa_to_sheet(rows), 'Student Data'); return xlsx.write(b, { type: 'buffer', bookType: 'xlsx' }); };
+    const unanswered = await uploadFile(tokens.admin, aoa([['ROLL NO', 'NAME', 'CLASS', 'M1', 'M2', 'S1'], [7, 'Kiran', '7-C', 'B', 'C']]), { keyId: key.key_id });
+    assert.equal(unanswered.status, 200, unanswered.text);
+    assert.equal((await call('DELETE', `/api/upload/${unanswered.json.upload_id}`, { token: tokens.admin })).status, 200);
+
+    // A key that marked uploads cannot be deleted until they are
+    assert.equal((await call('DELETE', `/api/answer-keys/${key.key_id}`, { token: tokens.admin })).status, 409);
+    assert.equal((await call('DELETE', `/api/upload/${up.json.upload_id}`, { token: tokens.admin })).status, 200);
+    assert.equal((await call('DELETE', `/api/answer-keys/${key.key_id}`, { token: tokens.s1 })).status, 403);
+    assert.equal((await call('DELETE', `/api/answer-keys/${key.key_id}`, { token: tokens.admin })).status, 200);
 });
 
 test('timestamps are sent as UTC ISO strings', async () => {
-    const list = await call('GET', '/api/uploads', { token: tokens.s1 });
+    const list = await call('GET', '/api/uploads', { token: tokens.admin });
     assert.match(list.json.uploads[0].uploaded_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
 });
 
 // ---------- Approval, PDF and email ----------
 
-test('approval makes a PDF, emails it via n8n and n8n can mark it completed', { timeout: 120000 }, async () => {
+test('approval makes a PDF, emails it to the principal and marks the upload completed', { timeout: 120000 }, async () => {
     const payload = '<img src=x onerror="document.title=\'XSS\'">';
-    const up = await uploadFile(tokens.s1, excel([...goodRows, { student_name: payload, class: '7', roll_number: '9', Maths: 50, [payload]: payload }]));
+    const up = await uploadFile(tokens.admin, excel([...goodRows, { student_name: payload, class: '7', roll_number: '9', Maths: 50, [payload]: payload }]));
     const id = up.json.upload_id;
-    n8n.fail = false;
-    n8n.received.length = 0;
+    smtp.fail = false;
 
     const ap = await call('POST', '/api/approve-upload', { token: tokens.admin, body: { upload_id: id, status: 'APPROVED' } });
     assert.equal(ap.status, 200, ap.text);
     assert.equal(ap.json.email_status, 'SENT');
+    assert.equal(ap.json.status, 'COMPLETED');
     assert.equal(ap.json.warning, null);
 
-    const sent = n8n.received.find(r => r.path === '/webhook/upload-approved').body;
-    assert.equal(sent.upload_id, id);
-    assert.equal(sent.principal_email, 'principal.sch001@example.org');
-    assert.equal(sent.callback_url, `${BASE}/api/complete-upload`);
+    const mail = await waitForMail(m => m.to.includes('principal.sch001@example.org') && m.data.includes(`Report_Green_Valley_High_School_${id}.pdf`));
+    const body = decodeQP(mail.data);
+    assert.match(body, /Subject: School report card - Green Valley High School/);
+    assert.match(body, /From: "?NSF School Reports"? <reports@example\.org>/);
+    // Gmail app passwords are shown with spaces; they are sent without
+    assert.deepEqual(smtp.logins.at(-1), { user: 'reports@example.org', pass: 'abcdefghijklmnop' });
+    assert.equal(pdfAttachment(mail.data).subarray(0, 5).toString(), '%PDF-');
+    // The server is only on this computer, so no download link is put in the email
+    assert.ok(!body.includes('generated-reports'));
 
-    // The emailed link works without a login, and only for this PDF
-    const pdf = await fetch(sent.pdf_url);
+    const done = await call('GET', `/api/upload/${id}`, { token: tokens.admin });
+    assert.equal(done.json.upload.status, 'COMPLETED');
+    assert.equal(done.json.upload.email_status, 'SENT');
+    assert.equal(done.json.upload.reviewed_by, 'admin1');
+    assert.match(done.json.upload.delivered_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+    // Once approved, the school can see it and download its report card
+    assert.equal((await call('GET', `/api/upload/${id}`, { token: tokens.s1 })).status, 200);
+    assert.equal((await download(tokens.s1, `/generated-reports/report_${id}.pdf`)).status, 200);
+
+    // Signed download links work without a login, and only for their own PDF
+    const auth = require('../auth');
+    const link = `/generated-reports/report_${id}.pdf?token=${auth.issueDownloadToken(id)}`;
+    const pdf = await download(null, link);
     assert.equal(pdf.status, 200);
-    const bytes = Buffer.from(await pdf.arrayBuffer());
-    assert.equal(bytes.subarray(0, 5).toString(), '%PDF-');
-    assert.equal((await fetch(sent.pdf_url.replace(`report_${id}`, `report_${id + 1}`))).status, 401);
+    assert.equal(pdf.buffer.subarray(0, 5).toString(), '%PDF-');
+    assert.equal((await download(null, link.replace(`report_${id}`, `report_${id + 1}`))).status, 401);
     assert.equal((await call('GET', `/generated-reports/report_${id}.pdf`)).status, 401);
     assert.equal((await call('GET', `/generated-reports/report_${id}.pdf`, { token: tokens.s2 })).status, 404);
 
-    // Approving twice is refused
+    // Approving twice, or emailing again, is refused; the old n8n callback is gone
     assert.equal((await call('POST', '/api/approve-upload', { token: tokens.admin, body: { upload_id: id, status: 'APPROVED' } })).status, 409);
-
-    // n8n callback: needs the token it was given
-    assert.equal((await call('POST', '/api/complete-upload', { body: { upload_id: id } })).status, 401);
-    assert.equal((await call('POST', '/api/complete-upload', { body: { upload_id: id + 1, callback_token: sent.callback_token } })).status, 401);
-    assert.equal((await call('POST', '/api/complete-upload', { body: { upload_id: id, callback_token: sent.callback_token } })).status, 200);
-    assert.equal((await call('POST', '/api/complete-upload', { body: { upload_id: id, callback_token: sent.callback_token } })).status, 409);
-    const done = await call('GET', `/api/upload/${id}`, { token: tokens.admin });
-    assert.equal(done.json.upload.status, 'COMPLETED');
-    assert.equal(done.json.upload.reviewed_by, 'n8n-automation');
+    assert.equal((await call('POST', `/api/upload/${id}/resend-email`, { token: tokens.admin })).status, 409);
+    assert.equal((await call('POST', '/api/complete-upload', { body: { upload_id: id } })).status, 404);
 });
 
 test('report page shows uploaded HTML as text, under a strict CSP', { timeout: 60000 }, async () => {
     const payload = '<img src=x onerror="document.title=\'XSS\'">';
-    const id = (await uploadFile(tokens.s1, excel([{ student_name: payload, roll_number: '1', Maths: 5, [payload]: payload }]))).json.upload_id;
+    const id = (await uploadFile(tokens.admin, excel([{ student_name: payload, roll_number: '1', Maths: 5, [payload]: payload }]))).json.upload_id;
 
     // Render it in Chrome exactly as the PDF generator does
     const puppeteer = require('puppeteer');
@@ -277,42 +519,186 @@ test('report page shows uploaded HTML as text, under a strict CSP', { timeout: 6
     assert.ok(!/\.innerHTML\s*[+]?=/.test(js), 'report.js must not assign innerHTML');
 });
 
-test('when n8n is down the admin is told, and can retry the email', { timeout: 120000 }, async () => {
-    const id = (await uploadFile(tokens.s1, excel(goodRows))).json.upload_id;
-    n8n.fail = true;
+test('when email fails the admin is told why, and can retry', { timeout: 120000 }, async () => {
+    const id = (await uploadFile(tokens.admin, excel(goodRows))).json.upload_id;
+    const row = async () => (await call('GET', `/api/upload/${id}`, { token: tokens.admin })).json.upload;
+
+    // Mail server refuses the message
+    smtp.fail = true;
     const ap = await call('POST', '/api/approve-upload', { token: tokens.admin, body: { upload_id: id, status: 'APPROVED' } });
+    smtp.fail = false;
     assert.equal(ap.status, 200);
     assert.equal(ap.json.email_status, 'FAILED');
-    assert.match(ap.json.warning, /could not be emailed/);
-    let row = (await call('GET', `/api/upload/${id}`, { token: tokens.admin })).json.upload;
-    assert.equal(row.status, 'APPROVED');
-    assert.equal(row.email_status, 'FAILED');
+    assert.equal(ap.json.status, 'APPROVED');
+    assert.match(ap.json.warning, /could not be emailed.*temporarily unavailable/);
+    assert.equal((await row()).status, 'APPROVED');
+    assert.equal((await row()).email_status, 'FAILED');
 
-    n8n.fail = false;
+    // Wrong Gmail app password
+    smtp.badLogin = true;
+    const bad = await call('POST', `/api/upload/${id}/resend-email`, { token: tokens.admin });
+    smtp.badLogin = false;
+    assert.equal(bad.json.email_status, 'FAILED');
+    assert.match(bad.json.warning, /Gmail refused the login/);
+
+    // Email not set up at all
+    const user = process.env.SMTP_USER;
+    delete process.env.SMTP_USER;
+    const off = await call('POST', `/api/upload/${id}/resend-email`, { token: tokens.admin });
+    process.env.SMTP_USER = user;
+    assert.equal(off.json.email_status, 'SKIPPED');
+    assert.match(off.json.warning, /email is not set up/);
+    assert.equal((await row()).email_status, 'SKIPPED');
+
     const retry = await call('POST', `/api/upload/${id}/resend-email`, { token: tokens.admin });
     assert.equal(retry.status, 200);
     assert.equal(retry.json.email_status, 'SENT');
-    row = (await call('GET', `/api/upload/${id}`, { token: tokens.admin })).json.upload;
-    assert.equal(row.email_status, 'SENT');
+    assert.equal((await row()).status, 'COMPLETED');
+    assert.equal((await row()).email_status, 'SENT');
 });
 
-test('rejection reason is shown to the school and a rejected upload cannot be approved', async () => {
-    const id = (await uploadFile(tokens.s1, excel(goodRows))).json.upload_id;
+test('a rejected upload keeps its reason, is hidden from the school and cannot be approved', async () => {
+    const id = (await uploadFile(tokens.admin, excel(goodRows))).json.upload_id;
     const rej = await call('POST', '/api/approve-upload', { token: tokens.admin, body: { upload_id: id, status: 'REJECTED', notes: 'Class 7 marks are missing' } });
     assert.equal(rej.status, 200);
-    const mine = (await call('GET', '/api/uploads', { token: tokens.s1 })).json.uploads.find(u => u.upload_id === id);
-    assert.equal(mine.status, 'REJECTED');
-    assert.equal(mine.notes, 'Class 7 marks are missing');
+    const row = (await call('GET', '/api/uploads', { token: tokens.admin })).json.uploads.find(u => u.upload_id === id);
+    assert.equal(row.status, 'REJECTED');
+    assert.equal(row.notes, 'Class 7 marks are missing');
+    assert.ok(!(await call('GET', '/api/uploads', { token: tokens.s1 })).json.uploads.some(u => u.upload_id === id));
     assert.equal((await call('POST', '/api/approve-upload', { token: tokens.admin, body: { upload_id: id, status: 'APPROVED' } })).status, 409);
 });
 
 test('deleting an upload removes its students and files', async () => {
     const { db } = require('../db');
-    const id = (await uploadFile(tokens.s1, excel(goodRows))).json.upload_id;
+    const id = (await uploadFile(tokens.admin, excel(goodRows))).json.upload_id;
     assert.equal((await db.getStudentsByUpload(id)).length, 2);
     assert.equal((await call('DELETE', `/api/upload/${id}`, { token: tokens.admin })).status, 200);
     assert.equal((await db.getStudentsByUpload(id)).length, 0);
     assert.equal((await call('GET', `/api/upload/${id}`, { token: tokens.admin })).status, 404);
+});
+
+// ---------- Schools and delivery status ----------
+
+test('admins add and edit schools; bad details are refused', async () => {
+    const add = (body) => call('POST', '/api/schools', { token: tokens.admin, body });
+    const bad = await add({ school_id: 'x', school_name: '', principal_email: 'not-an-email' });
+    assert.equal(bad.status, 400);
+    assert.equal(bad.json.details.length, 3);
+    assert.equal((await add({ school_id: 'SCH001', school_name: 'Copy', principal_email: 'a@example.org' })).status, 409);
+
+    const ok = await add({ school_id: 'sch009', school_name: 'Hill Top School', principal_email: 'hm.hilltop@example.org', district: 'East District' });
+    assert.equal(ok.status, 201, ok.text);
+    assert.equal(ok.json.school.school_id, 'SCH009');
+
+    const edit = await call('PUT', '/api/schools/SCH009', { token: tokens.admin, body: { school_name: 'Hill Top High School', principal_email: 'principal.hilltop@example.org' } });
+    assert.equal(edit.status, 200, edit.text);
+    assert.equal(edit.json.school.principal_email, 'principal.hilltop@example.org');
+    assert.equal((await call('PUT', '/api/schools/NOPE', { token: tokens.admin, body: { school_name: 'X', principal_email: 'x@example.org' } })).status, 404);
+
+    const all = await call('GET', '/api/schools', { token: tokens.admin });
+    assert.equal(all.json.schools.find(s => s.school_id === 'SCH009').principal_email, 'principal.hilltop@example.org');
+});
+
+test('delivery status shows each school, and the date its report card was delivered', { timeout: 120000 }, async () => {
+    await call('POST', '/api/schools', { token: tokens.admin, body: { school_id: 'SCH010', school_name: 'River Side School', principal_email: 'hm.riverside@example.org' } });
+    const status = async () => (await call('GET', '/api/delivery-status', { token: tokens.admin })).json;
+    const rowOf = async () => (await status()).schools.find(s => s.school_id === 'SCH010');
+
+    assert.equal((await rowOf()).state, 'NOT_UPLOADED');
+    const id = (await uploadFile(tokens.admin, excel(goodRows), { schoolId: 'SCH010' })).json.upload_id;
+    assert.equal((await rowOf()).state, 'WAITING');
+
+    // Approved while email is off: approved, not delivered
+    const user = process.env.SMTP_USER;
+    delete process.env.SMTP_USER;
+    await call('POST', '/api/approve-upload', { token: tokens.admin, body: { upload_id: id, status: 'APPROVED' } });
+    process.env.SMTP_USER = user;
+    const approved = await rowOf();
+    assert.equal(approved.state, 'NOT_EMAILED');
+    assert.equal(approved.delivered_at, null);
+    assert.ok(approved.approved_at);
+
+    await call('POST', `/api/upload/${id}/resend-email`, { token: tokens.admin });
+    const delivered = await rowOf();
+    assert.equal(delivered.state, 'DELIVERED');
+    assert.equal(delivered.upload_id, id);
+    assert.match(delivered.delivered_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+
+    const all = await status();
+    assert.equal(all.total, all.schools.length);
+    assert.equal(Object.values(all.counts).reduce((a, b) => a + b, 0), all.total);
+    // Delivered schools come first
+    assert.equal(all.schools[0].state, 'DELIVERED');
+    // Narrowed to a test nobody took: every school is still listed, none uploaded
+    const none = (await call('GET', '/api/delivery-status?key_id=99999', { token: tokens.admin })).json;
+    assert.equal(none.counts.NOT_UPLOADED, none.total);
+    assert.equal((await call('GET', '/api/delivery-status?key_id=abc', { token: tokens.admin })).status, 400);
+});
+
+test('admins can preview a report card before approving it', { timeout: 120000 }, async () => {
+    const id = (await uploadFile(tokens.admin, excel(goodRows))).json.upload_id;
+    assert.equal((await call('POST', `/api/upload/${id}/preview`, { token: tokens.admin })).status, 200);
+    const pdf = await download(tokens.admin, `/generated-reports/report_${id}.pdf`);
+    assert.equal(pdf.status, 200);
+    assert.equal(pdf.buffer.subarray(0, 5).toString(), '%PDF-');
+    // The school cannot see it until it is approved
+    assert.equal((await download(tokens.s1, `/generated-reports/report_${id}.pdf`)).status, 404);
+    await call('POST', '/api/approve-upload', { token: tokens.admin, body: { upload_id: id, status: 'REJECTED' } });
+    assert.equal((await call('POST', `/api/upload/${id}/preview`, { token: tokens.admin })).status, 409);
+});
+
+// ---------- Report card numbers ----------
+
+test('report card: absent left out, bands, NSF average only with 3+ schools, wrong-answer hints', () => {
+    const { buildReport, median, bandFor } = require('../report-stats');
+    assert.equal(median([3, 1, 2]), 2);
+    assert.equal(median([4, 1, 2, 3]), 2.5);
+    assert.deepEqual([0, 34.9, 35, 50, 74.9, 75, 100].map(bandFor),
+        ['beginning', 'beginning', 'developing', 'proficient', 'proficient', 'advanced', 'advanced']);
+
+    const key = {
+        name: 'Test', class_name: '7',
+        questions: [
+            { code: 'M1', subject: 'Math', skill: 'Fractions', correct: ['A'], marks: 1 },
+            { code: 'M2', subject: 'Math', skill: 'Angles', correct: ['B'], marks: 1 },
+            { code: 'E1', subject: 'English', skill: 'Verbs', correct: ['C'], marks: 1 },
+            { code: 'E2', subject: 'English', skill: 'Idioms', correct: ['D'], marks: 1 }
+        ]
+    };
+    const student = (cls, roll, answers) => ({ class: cls, roll_number: String(roll), student_name: `S${roll}`, answers: JSON.stringify(answers) });
+    const students = [
+        student('7-A', 1, { M1: 'A', M2: 'B', E1: 'C', E2: 'D' }), // 100
+        student('7-A', 2, { M1: 'A', M2: 'C', E1: 'C', E2: 'A' }), // 50
+        student('7-B', 1, { M1: 'C', M2: 'C', E1: 'C', E2: 'A' }), // 25
+        student('7-B', 2, { M1: 'C', M2: 'C', E1: 'A', E2: 'A' }), // 0
+        student('7-B', 3, {})                                      // absent
+    ];
+    const upload = { school_id: 'SCH001', school_name: 'Green Valley', district: 'North' };
+    const peer = (answers) => ({ school_id: 'X', students: [student('7', 1, answers)] });
+
+    const r = buildReport({ upload, students, key, peers: [peer({ M1: 'A' })], reportDate: '1 Jan 2027' });
+    assert.deepEqual(r.participation, { listed: 5, assessed: 4, absent: 1 });
+    assert.equal(r.overall.mean, 43.8);
+    assert.equal(r.overall.median, 37.5);
+    assert.deepEqual(r.overall.bands.map(b => b.count), [2, 0, 1, 1]);
+    assert.equal(r.benchmark, null, 'two schools are not enough for a comparison');
+    assert.deepEqual(r.students.map(s => `${s.class}/${s.roll}`), ['7-A/1', '7-A/2', '7-B/1', '7-B/2', '7-B/3']);
+    assert.equal(r.students[4].overall, null);
+
+    // M2: 25% right, 75% chose C: a shared misunderstanding
+    const m2 = r.questions.find(q => q.code === 'M2');
+    assert.equal(m2.pct_correct, 25);
+    assert.deepEqual(m2.top_wrong, { option: 'C', pct: 75 });
+    assert.equal(m2.misunderstood, true);
+    assert.equal(r.questions.find(q => q.code === 'E1').misunderstood, false);
+    assert.match(r.findings.join(' '), /4 of 5 students took the test/);
+    // 7-A (75%) vs 7-B (12.5%): a clear gap, so it is mentioned
+    assert.equal(r.top_class, '7-A');
+
+    const withPeers = buildReport({ upload, students, key, peers: [peer({ M1: 'A' }), peer({ M1: 'A', M2: 'B' })], reportDate: '1 Jan 2027' });
+    // School averages 43.8, 25 and 50: each school counts once
+    assert.deepEqual(withPeers.benchmark && { schools: withPeers.benchmark.schools, mean: withPeers.benchmark.mean }, { schools: 3, mean: 39.6 });
+    assert.match(withPeers.findings.join(' '), /4 points above the average of the 3 NSF schools/);
 });
 
 test('server errors do not leak internals', async () => {

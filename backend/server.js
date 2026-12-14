@@ -6,7 +6,6 @@ const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const multer = require('multer');
 const xlsx = require('xlsx');
-const axios = require('axios');
 const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
@@ -14,16 +13,24 @@ const fs = require('fs');
 const { db, testConnection } = require('./db');
 const auth = require('./auth');
 const generatePDF = require('./scripts/generate-pdf');
-const { validateRows, subjectColumns, identityColumns } = require('./validate-upload');
+const { validateRows } = require('./validate-upload');
+const { parseAnswerKey, markAnswerSheet, subjectsOf } = require('./answer-key');
+const templates = require('./templates');
+const mailer = require('./mailer');
+const { buildReport } = require('./report-stats');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
-// Where n8n reaches this server to mark an upload COMPLETED (defaults to the public address)
-const CALLBACK_BASE_URL = (process.env.N8N_CALLBACK_BASE_URL || PUBLIC_BASE_URL).replace(/\/+$/, '');
+const FRONTEND_URL = (process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/+$/, '');
 const REPORTS_DIR = path.resolve(__dirname, process.env.REPORTS_DIR || 'n8n_files');
 const UPLOAD_DIR = path.resolve(__dirname, process.env.UPLOAD_DIR || 'uploads');
 const USERNAME_PATTERN = /^[A-Za-z0-9._-]{3,50}$/;
+const SCHOOL_ID_PATTERN = /^[A-Za-z0-9_-]{2,20}$/;
+const EMAIL_PATTERN = /^[^\s@<>"',;]+@[^\s@<>"',;]+\.[^\s@<>"',;]+$/;
+// Uploads a school account can see: only once its report has been approved
+const VISIBLE_TO_SCHOOLS = ['APPROVED', 'COMPLETED'];
+const REPORT_TIMEZONE = process.env.REPORT_TIMEZONE || 'Asia/Kolkata';
 const MAX_NOTES_LENGTH = 500;
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
@@ -41,7 +48,7 @@ if (process.env.TRUST_PROXY) app.set('trust proxy', Number(process.env.TRUST_PRO
 app.use(helmet({
     contentSecurityPolicy: { directives: { upgradeInsecureRequests: null } }
 }));
-app.use(cors({ origin: process.env.FRONTEND_URL || 'http://localhost:5173' }));
+app.use(cors({ origin: process.env.FRONTEND_URL || 'http://localhost:5173', exposedHeaders: ['Content-Disposition'] }));
 app.use(express.json({ limit: '100kb' }));
 app.use(auth.attachUser);
 
@@ -100,11 +107,20 @@ function looksLikeExcel(filePath) {
     }
 }
 
-function parseExcelFile(filePath) {
+// Reads the sheet called `sheetName` if the file has one (NSF templates keep the data on
+// "Student Data" / "Answer Key" with instructions on another sheet), otherwise the first sheet.
+function parseExcelFile(filePath, sheetName = 'student data') {
     try {
         const workbook = xlsx.readFile(filePath);
-        const worksheet = workbook.Sheets[workbook.SheetNames[0]];
-        return xlsx.utils.sheet_to_json(worksheet);
+        const dataSheet = workbook.SheetNames.find(n => n.trim().toLowerCase() === sheetName)
+            || workbook.SheetNames[0];
+        const worksheet = workbook.Sheets[dataSheet];
+        const rows = xlsx.utils.sheet_to_json(worksheet);
+        // Column names from row 1, including columns that are empty in every row (which
+        // sheet_to_json leaves out of the row objects)
+        const headerRow = xlsx.utils.sheet_to_json(worksheet, { header: 1, range: 0 })[0] || [];
+        Object.defineProperty(rows, 'headers', { value: headerRow.filter(h => h !== undefined && h !== null && String(h).trim() !== '').map(String) });
+        return rows;
     } catch {
         throw new HttpError(400, 'Could not read the Excel file');
     }
@@ -142,9 +158,14 @@ function publicUpload(u) {
         ...rest,
         uploaded_at: toIsoUtc(rest.uploaded_at),
         reviewed_at: toIsoUtc(rest.reviewed_at),
-        email_attempted_at: toIsoUtc(rest.email_attempted_at)
+        email_attempted_at: toIsoUtc(rest.email_attempted_at),
+        delivered_at: toIsoUtc(rest.delivered_at)
     };
 }
+
+// A school account only sees its own uploads, and only once they are approved
+const schoolMaySee = (user, upload) => auth.canAccessSchool(user, upload.school_id)
+    && (user.role === 'admin' || VISIBLE_TO_SCHOOLS.includes(upload.status));
 
 // Loads an upload the current request may see, or sends 401/404 and returns null.
 // A school user asking for another school's upload gets 404, so ids can't be probed.
@@ -156,62 +177,41 @@ async function loadAccessibleUpload(req, res, { allowRenderToken = false } = {})
         return null;
     }
     const upload = id ? await db.getUpload(id) : null;
-    if (!upload || (!renderOk && !auth.canAccessSchool(req.user, upload.school_id))) {
+    if (!upload || (!renderOk && !schoolMaySee(req.user, upload))) {
         res.status(404).json({ error: 'Upload not found' });
         return null;
     }
     return upload;
 }
 
-// Calls an n8n webhook. Returns { status: 'SENT' | 'FAILED' | 'SKIPPED', error }.
-// n8n answers only after its workflow has finished, so SENT means the workflow ran.
-async function triggerN8nWebhook(webhookUrl, data) {
-    if (!webhookUrl) {
-        console.log('⚠️  n8n webhook URL is not configured. Skipping webhook call.');
-        return { status: 'SKIPPED', error: 'n8n webhook URL is not configured' };
-    }
-    try {
-        const headers = { 'Content-Type': 'application/json' };
-        if (process.env.N8N_WEBHOOK_SECRET) headers['X-Webhook-Secret'] = process.env.N8N_WEBHOOK_SECRET;
-        await axios.post(webhookUrl, data, { headers, timeout: 30000 });
-        return { status: 'SENT', error: null };
-    } catch (error) {
-        const detail = error.response ? `n8n answered HTTP ${error.response.status}` : error.code || error.message;
-        console.error('n8n webhook error:', detail);
-        return { status: 'FAILED', error: detail };
-    }
-}
-
-// Makes sure the PDF exists, hands it to n8n to email the principal, and records the outcome.
+// Makes sure the PDF exists, emails it to the principal and records the outcome.
+// Once the email has gone the upload is COMPLETED.
 async function sendReportEmail(upload) {
     const uploadId = upload.upload_id;
-    if (!fs.existsSync(reportPath(uploadId))) {
-        await generatePDF(uploadId, reportPath(uploadId), auth.issueRenderToken(uploadId));
+    const pdfPath = reportPath(uploadId);
+    if (!fs.existsSync(pdfPath)) {
+        await generatePDF(uploadId, pdfPath, auth.issueRenderToken(uploadId));
     }
-    const result = await triggerN8nWebhook(process.env.N8N_WEBHOOK_APPROVAL_TRIGGER, {
-        upload_id: uploadId,
-        school_id: upload.school_id,
-        school_name: upload.school_name,
-        principal_email: upload.principal_email,
-        district: upload.district,
-        total_students: upload.total_students,
-        file_name: upload.file_name,
-        approved_at: new Date().toISOString(),
-        // Signed, expiring link: works for this one PDF only
-        pdf_url: `${PUBLIC_BASE_URL}/generated-reports/report_${uploadId}.pdf?token=${auth.issueDownloadToken(uploadId)}`,
-        pdf_name: `Report_Card_${uploadId}.pdf`,
-        // n8n must POST { upload_id, callback_token } to callback_url when the email has gone
-        callback_url: `${CALLBACK_BASE_URL}/api/complete-upload`,
-        callback_token: auth.issueCallbackToken(uploadId)
+    const result = await mailer.reportEmail({
+        to: upload.principal_email,
+        uploadId,
+        schoolName: upload.school_name,
+        testName: upload.key_name,
+        totalStudents: upload.total_students,
+        pdfPath,
+        pdfName: `Report_${safeFileName(upload.school_name || upload.school_id).replace(/\s+/g, "_")}_${uploadId}.pdf`,
+        // Signed, expiring link to this one PDF (only included when the server is reachable from outside)
+        downloadUrl: `${PUBLIC_BASE_URL}/generated-reports/report_${uploadId}.pdf?token=${auth.issueDownloadToken(uploadId)}`
     });
     await db.setEmailStatus(uploadId, result.status, result.error);
+    if (result.status === 'SENT') await db.markUploadDelivered(uploadId);
     return result;
 }
 
 const emailWarning = (result) => result.status === 'SENT' ? null
     : result.status === 'SKIPPED'
-        ? 'The report was not emailed: n8n is not configured on the server.'
-        : `The report could not be emailed to the principal (${result.error}). Use "Retry email" once n8n is reachable.`;
+        ? 'The report was not emailed: email is not set up on the server (SMTP_USER and SMTP_PASS in backend/.env).'
+        : `The report could not be emailed to the principal (${result.error}). Use "Retry email" once this is fixed.`;
 
 // Wraps async handlers so errors reach the error handler below
 const handle = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
@@ -248,22 +248,6 @@ app.post('/api/auth/login', loginLimiter, handle(async (req, res) => {
     });
 }));
 
-// n8n calls this after emailing the principal. It must present the callback token
-// the backend sent it for this upload; only an APPROVED upload can become COMPLETED.
-app.post('/api/complete-upload', handle(async (req, res) => {
-    const uploadId = parseId(req.body && req.body.upload_id);
-    const token = req.body && req.body.callback_token;
-    if (!uploadId || !auth.verifyUploadToken(token, auth.TOKEN.CALLBACK, uploadId)) {
-        return res.status(401).json({ error: 'Invalid or expired callback token' });
-    }
-    const changed = await db.transitionUploadStatus(uploadId, 'APPROVED', 'COMPLETED', 'n8n-automation');
-    if (!changed) {
-        return res.status(409).json({ error: 'Upload is not in APPROVED state' });
-    }
-    await db.setEmailStatus(uploadId, 'SENT', null);
-    res.json({ success: true, message: 'Upload status updated to COMPLETED' });
-}));
-
 // Generated PDFs: a logged-in admin/own school, or the signed link from the principal's email
 app.get('/generated-reports/:filename', handle(async (req, res) => {
     const match = /^report_(\d+)\.pdf$/.exec(req.params.filename);
@@ -273,7 +257,7 @@ app.get('/generated-reports/:filename', handle(async (req, res) => {
     let allowed = auth.verifyUploadToken(req.query.token, auth.TOKEN.DOWNLOAD, uploadId);
     if (!allowed && req.user) {
         const upload = await db.getUpload(uploadId);
-        allowed = !!upload && auth.canAccessSchool(req.user, upload.school_id);
+        allowed = !!upload && schoolMaySee(req.user, upload);
     }
     if (!allowed) return res.status(req.user ? 404 : 401).send(req.user ? 'File not found' : 'Link is invalid or has expired');
 
@@ -287,28 +271,19 @@ app.get('/api/report-data/:id', handle(async (req, res) => {
     const upload = await loadAccessibleUpload(req, res, { allowRenderToken: true });
     if (!upload) return;
 
-    const students = (await db.getStudentsByUpload(upload.upload_id)).map(s => {
-        try {
-            return { ...s, response_data: typeof s.response_data === 'string' ? JSON.parse(s.response_data) : s.response_data };
-        } catch {
-            return { ...s, response_data: {} };
-        }
+    const [students, key] = await Promise.all([
+        db.getStudentsByUpload(upload.upload_id),
+        upload.key_id ? db.getAnswerKey(upload.key_id) : null
+    ]);
+    const peers = key ? await db.getPeerResults(key.key_id, upload.school_id) : [];
+    const report = buildReport({
+        upload,
+        students,
+        key,
+        peers,
+        reportDate: new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: REPORT_TIMEZONE })
     });
-    const rows = students.map(s => s.response_data || {});
-
-    res.json({
-        success: true,
-        school_name: upload.school_name,
-        district: upload.district,
-        total_students: upload.total_students,
-        report_date: new Date(toIsoUtc(upload.uploaded_at)).toLocaleDateString('en-IN', {
-            day: '2-digit', month: 'short', year: 'numeric', timeZone: process.env.REPORT_TIMEZONE || 'Asia/Kolkata'
-        }),
-        // Only these columns are averaged; roll numbers, class, IDs etc. never are
-        subject_columns: subjectColumns(rows),
-        identity_columns: identityColumns(rows),
-        students
-    });
+    res.json({ success: true, report });
 }));
 
 // ============================================
@@ -319,29 +294,118 @@ app.get('/api/auth/me', auth.requireAuth, (req, res) => {
     res.json({ success: true, user: req.user });
 });
 
-// Admins get every school; a school user only its own
+// Admins get every school with its principal's email; a school user only its own name
 app.get('/api/schools', auth.requireAuth, handle(async (req, res) => {
-    const schools = await db.getSchools(req.user.role === 'school' ? req.user.school_id : null);
-    res.json({ success: true, schools });
+    const schools = req.user.role === 'admin' ? await db.getSchoolsFull() : await db.getSchools(req.user.school_id);
+    res.json({ success: true, schools: schools.map(s => ({ ...s, created_at: toIsoUtc(s.created_at) })) });
 }));
 
-// Upload an Excel file. School users always upload for their own school.
-app.post('/api/upload', auth.requireRole('admin', 'school'), upload.single('file'), handle(async (req, res) => {
+// Checks the school form; returns the cleaned values or throws a 400
+function schoolFields(body, { withId }) {
+    const clean = (v, max) => String(v ?? '').trim().slice(0, max + 1);
+    const fields = {
+        school_name: clean(body.school_name, 150),
+        principal_email: clean(body.principal_email, 254),
+        district: clean(body.district, 100)
+    };
+    const problems = [];
+    if (withId) {
+        fields.school_id = clean(body.school_id, 20).toUpperCase();
+        if (!SCHOOL_ID_PATTERN.test(fields.school_id)) problems.push('School ID must be 2-20 letters, numbers, dashes or underscores (for example SCH004).');
+    }
+    if (!fields.school_name || fields.school_name.length > 150) problems.push('Please enter the school name (150 characters at most).');
+    if (!EMAIL_PATTERN.test(fields.principal_email) || fields.principal_email.length > 254) problems.push('Please enter a valid principal email address.');
+    if (fields.district.length > 100) problems.push('The district is too long (100 characters at most).');
+    if (problems.length) throw new HttpError(400, problems[0], problems.length > 1 ? problems : undefined);
+    return fields;
+}
+
+app.post('/api/schools', auth.requireRole('admin'), handle(async (req, res) => {
+    const fields = schoolFields(req.body || {}, { withId: true });
+    if (await db.getSchool(fields.school_id)) throw new HttpError(409, `School ID ${fields.school_id} is already used.`);
+    await db.createSchool(fields);
+    res.status(201).json({ success: true, school: await db.getSchool(fields.school_id) });
+}));
+
+app.put('/api/schools/:id', auth.requireRole('admin'), handle(async (req, res) => {
+    const fields = schoolFields(req.body || {}, { withId: false });
+    if (!(await db.updateSchool(req.params.id, fields))) throw new HttpError(404, 'School not found');
+    res.json({ success: true, school: await db.getSchool(req.params.id) });
+}));
+
+// Which schools have received their report for a test, and when.
+// One row per school; key_id narrows it to one test (otherwise any upload counts).
+const DELIVERY_ORDER = ['DELIVERED', 'NOT_EMAILED', 'WAITING', 'NOT_UPLOADED'];
+
+app.get('/api/delivery-status', auth.requireRole('admin'), handle(async (req, res) => {
+    const keyId = req.query.key_id ? parseId(req.query.key_id) : null;
+    if (req.query.key_id && !keyId) throw new HttpError(400, 'key_id must be a number');
+    const [schools, uploads] = await Promise.all([db.getSchoolsFull(), db.getAllUploads()]);
+    const forTest = uploads.filter(u => !keyId || u.key_id === keyId);
+
+    const rows = schools.map((school) => {
+        // getAllUploads is newest first, so find() picks the latest of each kind
+        const mine = forTest.filter(u => u.school_id === school.school_id);
+        const delivered = mine.find(u => u.status === 'COMPLETED');
+        const approved = mine.find(u => u.status === 'APPROVED');
+        const waiting = mine.find(u => u.status === 'PENDING');
+        const rejected = mine.find(u => u.status === 'REJECTED');
+        const upload = delivered || approved || waiting || null;
+        const state = delivered ? 'DELIVERED' : approved ? 'NOT_EMAILED' : waiting ? 'WAITING' : 'NOT_UPLOADED';
+        return {
+            school_id: school.school_id,
+            school_name: school.school_name,
+            district: school.district,
+            principal_email: school.principal_email,
+            state,
+            upload_id: upload ? upload.upload_id : null,
+            test_name: upload ? upload.key_name : null,
+            total_students: upload ? upload.total_students : null,
+            uploaded_at: upload ? toIsoUtc(upload.uploaded_at) : null,
+            approved_at: upload && upload.status !== 'PENDING' ? toIsoUtc(upload.reviewed_at) : null,
+            delivered_at: delivered ? toIsoUtc(delivered.delivered_at || delivered.email_attempted_at) : null,
+            email_status: upload ? upload.email_status : null,
+            email_error: upload && upload.status === 'APPROVED' ? upload.email_error : null,
+            // A newer upload waiting behind a delivered report (for example a corrected file)
+            newer_waiting: !!(delivered && waiting && waiting.upload_id > delivered.upload_id),
+            last_rejected_at: !upload && rejected ? toIsoUtc(rejected.reviewed_at) : null
+        };
+    }).sort((a, b) => DELIVERY_ORDER.indexOf(a.state) - DELIVERY_ORDER.indexOf(b.state)
+        || (b.delivered_at || '').localeCompare(a.delivered_at || '')
+        || a.school_name.localeCompare(b.school_name));
+
+    const counts = Object.fromEntries(DELIVERY_ORDER.map(state => [state, rows.filter(r => r.state === state).length]));
+    res.json({ success: true, key_id: keyId, counts, total: rows.length, schools: rows });
+}));
+
+// Upload a school's answer sheet (NSF staff do this; schools no longer upload)
+app.post('/api/upload', auth.requireRole('admin'), upload.single('file'), handle(async (req, res) => {
     const filePath = req.file && req.file.path;
     let succeeded = false;
 
     try {
         if (!req.file) throw new HttpError(400, 'No file uploaded');
 
-        const schoolId = req.user.role === 'school' ? req.user.school_id : req.body.school_id;
-        if (!schoolId) throw new HttpError(400, 'school_id is required');
+        const schoolId = req.body.school_id;
+        if (!schoolId) throw new HttpError(400, 'Please choose the school');
 
         const school = await db.getSchool(schoolId);
         if (!school) throw new HttpError(404, 'School not found');
 
         if (!looksLikeExcel(filePath)) throw new HttpError(400, 'This is not a valid Excel file');
 
-        const { errors, warnings, students } = validateRows(parseExcelFile(filePath), schoolId);
+        // With a test chosen, the file holds the options students picked and is marked with
+        // that test's answer key; without one it must already hold scores.
+        let key = null;
+        if (req.body.key_id) {
+            const keyId = parseId(req.body.key_id);
+            key = keyId && await db.getAnswerKey(keyId);
+            if (!key) throw new HttpError(404, 'That test no longer exists. Please refresh the page and choose again.');
+        }
+        const rows = parseExcelFile(filePath);
+        const { errors, warnings, students } = key
+            ? markAnswerSheet(rows, schoolId, key.questions)
+            : validateRows(rows, schoolId);
         if (errors.length > 0) {
             throw new HttpError(400, 'The file was not uploaded because it has problems. Please fix them and upload again.', errors);
         }
@@ -352,24 +416,14 @@ app.post('/api/upload', auth.requireRole('admin', 'school'), upload.single('file
             school_id: schoolId,
             file_name: fileName,
             file_path: filePath,
-            uploaded_by: req.user.username
+            uploaded_by: req.user.username,
+            key_id: key ? key.key_id : null
         }, students);
-
-        // Tell the admin; a failure here doesn't affect the upload itself
-        triggerN8nWebhook(process.env.N8N_WEBHOOK_UPLOAD_NOTIFICATION, {
-            upload_id: uploadId,
-            school_id: schoolId,
-            school_name: school.school_name,
-            file_name: fileName,
-            total_students: students.length,
-            admin_email: process.env.ADMIN_EMAIL,
-            uploaded_at: new Date().toISOString()
-        });
 
         succeeded = true;
         res.json({
             success: true,
-            message: 'File uploaded successfully',
+            message: `Uploaded ${students.length} students for ${school.school_name}`,
             upload_id: uploadId,
             total_students: students.length,
             status: 'PENDING',
@@ -381,9 +435,11 @@ app.post('/api/upload', auth.requireRole('admin', 'school'), upload.single('file
     }
 }));
 
-// Uploads list: admins see all, a school user only its own
+// Uploads list: admins see all, a school user only its own approved reports
 app.get('/api/uploads', auth.requireAuth, handle(async (req, res) => {
-    const uploads = await db.getAllUploads(req.user.role === 'school' ? req.user.school_id : null);
+    const isSchool = req.user.role === 'school';
+    const uploads = (await db.getAllUploads(isSchool ? req.user.school_id : null))
+        .filter(u => !isSchool || VISIBLE_TO_SCHOOLS.includes(u.status));
     res.json({ success: true, uploads: uploads.map(publicUpload) });
 }));
 
@@ -392,6 +448,97 @@ app.get('/api/upload/:id', auth.requireAuth, handle(async (req, res) => {
     if (!upload) return;
     const students = await db.getStudentsByUpload(upload.upload_id);
     res.json({ success: true, upload: publicUpload(upload), students });
+}));
+
+// ============================================
+// Answer keys and templates
+// ============================================
+
+// What schools need to choose a test; admins also get usage counts and the questions
+function publicKey(k, { withQuestions = false } = {}) {
+    const { questions, ...rest } = k;
+    return {
+        key_id: rest.key_id,
+        name: rest.name,
+        class_name: rest.class_name,
+        question_count: questions.length,
+        subjects: subjectsOf(questions),
+        uploaded_at: toIsoUtc(rest.uploaded_at),
+        ...(withQuestions ? { file_name: rest.file_name, uploaded_by: rest.uploaded_by, upload_count: rest.upload_count, questions } : {})
+    };
+}
+
+const safeFileName = (name) => String(name).replace(/[^A-Za-z0-9 ._-]+/g, '').trim().slice(0, 80) || 'template';
+
+function sendXlsx(res, buffer, fileName) {
+    res.set({
+        'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'Content-Disposition': `attachment; filename="${safeFileName(fileName)}.xlsx"`,
+        'Cache-Control': 'no-store'
+    });
+    res.send(buffer);
+}
+
+app.get('/api/answer-keys', auth.requireAuth, handle(async (req, res) => {
+    const isAdmin = req.user.role === 'admin';
+    const keys = await db.listAnswerKeys();
+    res.json({ success: true, answer_keys: keys.map(k => publicKey(k, { withQuestions: isAdmin })) });
+}));
+
+// Correct answers are for admins only
+app.get('/api/answer-keys/:id', auth.requireRole('admin'), handle(async (req, res) => {
+    const key = await db.getAnswerKey(parseId(req.params.id));
+    if (!key) throw new HttpError(404, 'Answer key not found');
+    res.json({ success: true, answer_key: publicKey(key, { withQuestions: true }) });
+}));
+
+// The answer sheet a school fills in for one test (no correct answers in it)
+app.get('/api/answer-keys/:id/template', auth.requireAuth, handle(async (req, res) => {
+    const key = await db.getAnswerKey(parseId(req.params.id));
+    if (!key) throw new HttpError(404, 'Test not found');
+    sendXlsx(res, templates.answerSheetTemplate(key), `${key.name} - answer sheet`);
+}));
+
+app.get('/api/templates/answer-key', auth.requireRole('admin'), (req, res) => {
+    sendXlsx(res, templates.answerKeyTemplate(), 'NSF answer key template');
+});
+
+app.post('/api/answer-keys', auth.requireRole('admin'), upload.single('file'), handle(async (req, res) => {
+    const filePath = req.file && req.file.path;
+    try {
+        if (!req.file) throw new HttpError(400, 'No file uploaded');
+        const name = String(req.body.name || '').trim();
+        const className = String(req.body.class_name || '').trim();
+        if (!name) throw new HttpError(400, 'Please give the test a name');
+        if (name.length > 100 || className.length > 30) throw new HttpError(400, 'The test name or class is too long');
+        if (!looksLikeExcel(filePath)) throw new HttpError(400, 'This is not a valid Excel file');
+
+        const { errors, warnings, questions } = parseAnswerKey(parseExcelFile(filePath, 'answer key'));
+        if (errors.length) {
+            throw new HttpError(400, 'The answer key was not saved because it has problems. Please fix them and upload again.', errors);
+        }
+        const keyId = await db.createAnswerKey({
+            name,
+            class_name: className,
+            file_name: path.basename(req.file.originalname),
+            questions,
+            uploaded_by: req.user.username
+        });
+        res.json({ success: true, warnings, answer_key: publicKey(await db.getAnswerKey(keyId), { withQuestions: true }) });
+    } finally {
+        // The key is stored in the database; the uploaded file is not kept
+        removeFile(filePath);
+    }
+}));
+
+app.delete('/api/answer-keys/:id', auth.requireRole('admin'), handle(async (req, res) => {
+    const key = await db.getAnswerKey(parseId(req.params.id));
+    if (!key) throw new HttpError(404, 'Answer key not found');
+    if (key.upload_count > 0) {
+        throw new HttpError(409, `This answer key was used to mark ${key.upload_count} upload${key.upload_count === 1 ? '' : 's'}. Delete those uploads first.`);
+    }
+    await db.deleteAnswerKey(key.key_id);
+    res.json({ success: true });
 }));
 
 // ============================================
@@ -476,16 +623,32 @@ app.post('/api/approve-upload', auth.requireRole('admin'), handle(async (req, re
         const email = await sendReportEmail(upload);
         res.json({
             success: true,
-            message: 'Upload approved and report generated',
+            message: email.status === 'SENT' ? 'Upload approved and the report emailed to the principal' : 'Upload approved and report generated',
             upload_id: uploadId,
-            status,
+            status: email.status === 'SENT' ? 'COMPLETED' : 'APPROVED',
             email_status: email.status,
             warning: emailWarning(email)
         });
     });
 }));
 
-// Retry handing the report to n8n after an email failure
+// Makes the report card PDF for an upload that has not been approved yet, so the admin can
+// check it before it goes to the principal (download it afterwards from /generated-reports)
+app.post('/api/upload/:id/preview', auth.requireRole('admin'), handle(async (req, res) => {
+    const uploadId = parseId(req.params.id);
+    if (!uploadId) return res.status(404).json({ error: 'Upload not found' });
+    await withUploadLock(uploadId, res, async () => {
+        const upload = await db.getUpload(uploadId);
+        if (!upload) return res.status(404).json({ error: 'Upload not found' });
+        if (upload.status !== 'PENDING') {
+            return res.status(409).json({ error: 'This report has already been made; download it with "PDF".' });
+        }
+        await generatePDF(uploadId, reportPath(uploadId), auth.issueRenderToken(uploadId));
+        res.json({ success: true, upload_id: uploadId });
+    });
+}));
+
+// Retry emailing the report after a failure
 app.post('/api/upload/:id/resend-email', auth.requireRole('admin'), handle(async (req, res) => {
     const uploadId = parseId(req.params.id);
     if (!uploadId) return res.status(404).json({ error: 'Upload not found' });
@@ -500,7 +663,7 @@ app.post('/api/upload/:id/resend-email', auth.requireRole('admin'), handle(async
         res.json({
             success: email.status === 'SENT',
             email_status: email.status,
-            message: email.status === 'SENT' ? 'Report sent to n8n for emailing' : undefined,
+            message: email.status === 'SENT' ? 'Report emailed to the principal' : undefined,
             warning: emailWarning(email)
         });
     });

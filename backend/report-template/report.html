@@ -3,106 +3,260 @@
 
 <head>
     <meta charset="UTF-8">
-    <title>Principal Report Card</title>
+    <title>School report card</title>
     <style>
+        /* A4 portrait. Page margins and the page-number footer come from the PDF generator. */
+        @page { size: A4; }
+
+        :root {
+            --green: #31735F;
+            --green-dark: #245A4A;
+            --green-deep: #1B4638;
+            --soft: #E7F0EC;
+            --wash: #F3F8F5;
+            --track: #E4EDE8;
+            --line: #DCE5E0;
+            --ink: #1F2A26;
+            --muted: #5B6B65;
+            --band-beginning: #CFE3DA;
+            --band-developing: #8DBBA8;
+            --band-proficient: #4E937B;
+            --band-advanced: #245A4A;
+            --focus-ink: #7A4D00;
+            --focus-bg: #FBEBCF;
+        }
+
+        * { box-sizing: border-box; }
+
         body {
-            font-family: Arial, Helvetica, sans-serif;
             margin: 0;
-            padding: 0;
+            font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+            font-size: 10pt;
+            line-height: 1.4;
+            color: var(--ink);
+            -webkit-print-color-adjust: exact;
+            print-color-adjust: exact;
         }
 
-        .page {
-            padding: 40px;
-            page-break-after: always;
-        }
+        h1, h2, h3 { margin: 0; line-height: 1.2; }
+        h2 { font-size: 13pt; color: var(--green-deep); margin-bottom: 4px; }
+        h3 { font-size: 11pt; }
+        p { margin: 0; }
 
-        h1,
-        h2 {
-            text-align: center;
-            margin-bottom: 20px;
-        }
+        .page-break { break-before: page; }
+        .keep { break-inside: avoid; }
+        section { margin-top: 16px; }
+        .section-intro { color: var(--muted); font-size: 9pt; margin-bottom: 8px; }
+        .muted { color: var(--muted); }
+        .num { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
 
-        table {
-            width: 100%;
-            border-collapse: collapse;
-            margin-top: 20px;
+        /* ---------- Header ---------- */
+        .report-head {
+            display: flex;
+            align-items: center;
+            gap: 20px;
+            padding-bottom: 14px;
+            border-bottom: 3px solid var(--green);
         }
-
-        th,
-        td {
-            border: 1px solid #000;
-            padding: 12px;
-            text-align: center;
+        .report-head .logo { height: 46px; width: auto; }
+        .head-text { flex: 1; text-align: right; }
+        .eyebrow {
+            font-size: 8.5pt;
+            letter-spacing: .12em;
+            text-transform: uppercase;
+            font-weight: 700;
+            color: var(--green);
         }
+        .report-head h1 { font-size: 20pt; color: var(--ink); margin-top: 2px; }
+        .report-head .meta { color: var(--muted); font-size: 9.5pt; margin-top: 3px; }
 
-        th {
-            background-color: #f0f0f0;
-        }
-
-        .info-table td {
-            text-align: left;
-        }
-
-        .signature-section {
-            margin-top: 60px;
+        .running-head {
             display: flex;
             justify-content: space-between;
+            align-items: baseline;
+            border-bottom: 1px solid var(--line);
+            padding-bottom: 6px;
+            margin-bottom: 4px;
+            font-size: 8.5pt;
+            color: var(--muted);
+        }
+        .running-head strong { color: var(--green-deep); font-size: 9.5pt; }
+
+        /* ---------- Stat tiles ---------- */
+        .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 14px; }
+        .tile {
+            border: 1px solid var(--line);
+            border-top: 3px solid var(--green);
+            border-radius: 6px;
+            padding: 10px 12px 11px;
+        }
+        .tile-label { font-size: 8.5pt; color: var(--muted); }
+        .tile-value { font-size: 22pt; font-weight: 600; line-height: 1.1; margin-top: 2px; color: var(--ink); }
+        .tile-note { font-size: 8.5pt; color: var(--muted); margin-top: 3px; }
+        .tile.hero .tile-value { font-size: 28pt; color: var(--green-deep); }
+
+        /* ---------- Findings ---------- */
+        .findings { list-style: none; padding: 0; margin: 0; display: grid; gap: 4px; }
+        .findings li { position: relative; padding-left: 18px; }
+        .findings li::before {
+            content: "";
+            position: absolute;
+            left: 2px;
+            top: .55em;
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: var(--green);
         }
 
-        .signature {
-            text-align: center;
+        /* ---------- Band bar (one whole split into parts) ---------- */
+        .band-bar { display: flex; gap: 2px; height: 28px; margin-top: 6px; }
+        .band-part {
+            border-radius: 4px;
+            display: flex;
+            align-items: center;
+            padding-left: 8px;
+            font-size: 9pt;
+            font-weight: 600;
+            white-space: nowrap;
+            overflow: visible;
         }
+        .band-part.light { color: var(--ink); }
+        .band-part.dark { color: #fff; }
+        .legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 8px; font-size: 9pt; }
+        .legend-item { display: flex; align-items: center; gap: 6px; }
+        .swatch { width: 10px; height: 10px; border-radius: 2px; flex: none; }
+        .band-beginning { background: var(--band-beginning); }
+        .band-developing { background: var(--band-developing); }
+        .band-proficient { background: var(--band-proficient); }
+        .band-advanced { background: var(--band-advanced); }
+
+        /* ---------- Meter bars ---------- */
+        .meter { position: relative; height: 12px; background: var(--track); border-radius: 0 4px 4px 0; }
+        .meter-fill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--green); border-radius: 0 4px 4px 0; }
+        .meter.thin { height: 9px; }
+        .ref-line {
+            position: absolute;
+            top: -4px;
+            bottom: -4px;
+            width: 0;
+            border-left: 1.5px dashed var(--muted);
+        }
+        .ref-label {
+            position: absolute;
+            top: -17px;
+            transform: translateX(-50%);
+            font-size: 7.5pt;
+            color: var(--muted);
+            white-space: nowrap;
+        }
+
+        /* ---------- Subjects on page 1 ---------- */
+        .subject-rows { display: grid; gap: 10px; margin-top: 8px; }
+        .subject-row {
+            display: grid;
+            grid-template-columns: 130px 1fr 52px;
+            column-gap: 14px;
+            align-items: center;
+        }
+        .subject-name { font-weight: 700; }
+        .subject-name small { display: block; font-weight: 400; color: var(--muted); font-size: 8.5pt; }
+        .subject-value { font-size: 15pt; font-weight: 600; text-align: right; }
+        .subject-notes {
+            grid-column: 2 / 4;
+            display: flex;
+            gap: 16px;
+            font-size: 8.5pt;
+            color: var(--muted);
+            margin-top: 5px;
+        }
+        .subject-notes b { color: var(--ink); font-weight: 600; }
+        .axis {
+            display: grid;
+            grid-template-columns: 130px 1fr 52px;
+            column-gap: 14px;
+            font-size: 7.5pt;
+            color: var(--muted);
+        }
+        .axis-ticks { display: flex; justify-content: space-between; border-top: 1px solid var(--line); padding-top: 2px; }
+
+        /* ---------- Strengths and focus ---------- */
+        .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+        .skill-card {
+            border: 1px solid var(--line);
+            border-radius: 6px;
+            padding: 12px 14px;
+        }
+        .skill-card.strength { border-top: 3px solid var(--green); }
+        .skill-card.focus { border-top: 3px solid #C98A1B; }
+        .skill-card h3 { margin-bottom: 2px; }
+        .skill-list { list-style: none; padding: 0; margin: 8px 0 0; display: grid; gap: 10px; }
+        .skill-item-head { display: flex; gap: 8px; align-items: baseline; }
+        .code {
+            font-size: 8pt;
+            font-weight: 700;
+            color: var(--green-deep);
+            background: var(--soft);
+            border-radius: 3px;
+            padding: 0 5px;
+            flex: none;
+        }
+        .skill-text { flex: 1; font-size: 9.5pt; }
+        .skill-value { font-weight: 700; font-size: 10pt; }
+        .skill-item .meter { margin-top: 4px; }
+        .skill-hint { font-size: 8.5pt; color: var(--muted); margin-top: 3px; }
+
+        /* ---------- Tables ---------- */
+        table { width: 100%; border-collapse: collapse; }
+        th {
+            text-align: left;
+            font-size: 8.5pt;
+            font-weight: 700;
+            color: var(--muted);
+            border-bottom: 1.5px solid var(--green);
+            padding: 5px 6px;
+        }
+        td { border-bottom: 1px solid var(--line); padding: 5px 6px; vertical-align: middle; }
+        tr { break-inside: avoid; }
+        thead { display: table-header-group; }
+        .compact td { padding: 3.5px 6px; font-size: 9pt; }
+        .tag {
+            display: inline-block;
+            font-size: 7.5pt;
+            font-weight: 700;
+            border-radius: 3px;
+            padding: 0 5px;
+            margin-right: 4px;
+        }
+        .tag.strength { background: var(--soft); color: var(--green-deep); }
+        .tag.focus { background: var(--focus-bg); color: var(--focus-ink); }
+        .cell-meter { width: 30%; }
+        .cell-note { width: 17%; font-size: 8pt; }
+        .band-cell { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+        .absent { color: var(--muted); font-style: italic; }
+
+        .subject-block { margin-top: 18px; }
+        .subject-block h3 { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px; }
+        .subject-block h3 span { font-size: 9pt; font-weight: 400; color: var(--muted); }
+
+        .note-box {
+            background: var(--wash);
+            border-left: 3px solid var(--green);
+            padding: 10px 14px;
+            font-size: 9pt;
+            border-radius: 0 6px 6px 0;
+        }
+        .note-box ul { margin: 6px 0 0; padding-left: 16px; }
+        .note-box li { margin-top: 3px; }
+
+        .sign-off { margin-top: 18px; font-size: 8.5pt; color: var(--muted); }
+
+        #error { color: #A1261B; padding: 40px; }
     </style>
 </head>
 
 <body>
-
-    <!-- PAGE 1 : SUBJECT AVERAGES -->
-    <div class="page" id="summary-page">
-        <h1 id="school-name">School Name</h1>
-        <h2>Principal Academic Summary</h2>
-
-        <table id="summary-table">
-            <tr>
-                <th>Subject</th>
-                <th>Average Marks</th>
-                <th>Grade</th>
-            </tr>
-            <!-- Rows will be injected here -->
-        </table>
-
-        <div class="signature-section">
-            <div class="signature">
-                _______________________<br>
-                Principal
-            </div>
-            <div class="signature">
-                Date: <span id="report-date">___________</span>
-            </div>
-        </div>
-    </div>
-
-    <!-- PAGE 2 : STUDENT DETAILS TEMPLATE -->
-    <!-- We hide this initially and clone it for each student -->
-    <div class="page student-page-template" style="display: none;">
-        <h1>Student Details</h1>
-
-        <table class="info-table">
-            <tr>
-                <td><strong>Student Name</strong></td>
-                <td class="val-name"></td>
-            </tr>
-            <tr>
-                <td><strong>Roll Number</strong></td>
-                <td class="val-roll"></td>
-            </tr>
-            <tr>
-                <td><strong>Class / Section</strong></td>
-                <td class="val-class"></td>
-            </tr>
-            <!-- Dynamic rows will be appended here -->
-        </table>
-    </div>
+    <main id="report"></main>
 
     <!-- Script is a separate file so the server's Content-Security-Policy can forbid inline scripts -->
     <script src="report.js"></script>

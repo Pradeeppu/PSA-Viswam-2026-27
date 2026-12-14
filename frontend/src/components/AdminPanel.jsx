@@ -1,14 +1,51 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import api, { downloadReport, errorMessage } from '../lib/api';
 import Alert from './Alert';
+import { InboxIcon, DownloadIcon, TrashIcon, RetryIcon, ChevronIcon, EyeIcon } from './Icons';
+import useCountUp from '../lib/useCountUp';
 
-// What the principal-email column shows for each email_status
-const EMAIL_LABELS = {
-    SENT: { text: '📧 Sent', badge: 'badge-completed' },
-    FAILED: { text: '⚠️ Failed', badge: 'badge-rejected' },
-    SKIPPED: { text: '⚠️ Not sent (n8n off)', badge: 'badge-pending' },
-    NOT_SENT: { text: '—', badge: 'badge-muted' }
+// A summary number that counts up when it changes; clicking it filters the table
+function Stat({ value, label, kind, filter, active, onSelect }) {
+    const shown = useCountUp(value);
+    return (
+        <button type="button" className={`stat stat-${kind} ${active ? 'selected' : ''}`} onClick={() => onSelect(filter)} aria-pressed={active}>
+            <div className="stat-value">{shown}</div>
+            <div className="stat-label">{label}</div>
+        </button>
+    );
+}
+
+// The line under an approved upload's status, from its email_status
+const EMAIL_NOTES = {
+    SENT: { text: 'Report emailed', tone: 'ok' },
+    FAILED: { text: 'Email failed', tone: 'bad' },
+    SKIPPED: { text: 'Email is off, not sent', tone: 'warn' },
+    NOT_SENT: { text: 'Email not sent yet', tone: 'warn' }
 };
+
+// "14 Dec 2026, 1:13 pm"
+const formatDate = (value) => new Date(value).toLocaleString('en-IN', {
+    day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit'
+});
+
+const STATUS_LABELS = {
+    PENDING: 'Pending',
+    APPROVED: 'Approved',
+    REJECTED: 'Rejected',
+    COMPLETED: 'Delivered'
+};
+
+const FILTERS = ['ALL', 'PENDING', 'APPROVED', 'COMPLETED', 'REJECTED'];
+
+// "% Score" from a marked upload, or the number of columns for a plain scores file
+function scoreOf(student) {
+    let data = {};
+    try { data = JSON.parse(student.response_data || '{}'); } catch { /* shown as empty */ }
+    // A blank answer sheet: the student was absent and has no score
+    if (data['% Score'] === null) return <span className="muted small">Absent</span>;
+    if (data['% Score'] !== undefined && data['% Score'] !== '') return `${data['% Score']}%`;
+    return <span className="muted small">{Object.keys(data).length} columns</span>;
+}
 
 function AdminPanel() {
     const [uploads, setUploads] = useState([]);
@@ -51,14 +88,29 @@ function AdminPanel() {
         }
     };
 
+    const closeDetails = () => {
+        setSelectedUpload(null);
+        setStudents([]);
+    };
+
+    // The details panel closes with Escape, and puts focus on its Close button when it opens
+    const closeButtonRef = useRef(null);
+    const detailsOpen = Boolean(selectedUpload);
+    useEffect(() => {
+        if (!detailsOpen) return undefined;
+        closeButtonRef.current?.focus();
+        const onKey = (e) => { if (e.key === 'Escape') closeDetails(); };
+        document.addEventListener('keydown', onKey);
+        return () => document.removeEventListener('keydown', onKey);
+    }, [detailsOpen]);
+
     const handleApproval = async (uploadId, status) => {
         let notes = '';
         if (status === 'REJECTED') {
-            // The school sees this reason in its upload history
-            const reason = prompt(`Reject upload #${uploadId}?\n\nTell the school what to fix (shown to them):`);
+            const reason = prompt(`Reject upload #${uploadId}?\n\nReason (kept with the upload, for example "wrong school" or "Class 7-B missing"):`);
             if (reason === null) return;
             notes = reason;
-        } else if (!confirm(`Approve upload #${uploadId}? This generates the report and emails it to the principal.`)) {
+        } else if (!confirm(`Approve upload #${uploadId}? This makes the school report card and emails it to the principal.`)) {
             return;
         }
 
@@ -71,11 +123,11 @@ function AdminPanel() {
             const { data } = await api.post(`/approve-upload`, { upload_id: uploadId, status, notes });
 
             if (status === 'REJECTED') {
-                setMessage({ type: 'success', text: `Upload #${uploadId} rejected. The school can see the reason.` });
+                setMessage({ type: 'success', text: `Upload #${uploadId} rejected. Upload a corrected file for the school when it is ready.` });
             } else if (data.warning) {
                 setMessage({ type: 'warning', text: `Upload #${uploadId} approved and its report generated. ${data.warning}` });
             } else {
-                setMessage({ type: 'success', text: `✅ Upload #${uploadId} approved. The report has been emailed to the principal.` });
+                setMessage({ type: 'success', text: `Upload #${uploadId} approved. The report card has been emailed to the principal.` });
             }
 
             fetchUploads();
@@ -97,8 +149,9 @@ function AdminPanel() {
             const { data } = await api.post(`/upload/${uploadId}/resend-email`);
             setMessage(data.warning
                 ? { type: 'warning', text: data.warning }
-                : { type: 'success', text: `📧 Report for upload #${uploadId} sent to the principal.` });
+                : { type: 'success', text: `Report for upload #${uploadId} emailed to the principal.` });
             fetchUploads();
+            if (selectedUpload?.upload_id === uploadId) viewUploadDetails(uploadId);
         } catch (error) {
             setMessage({ type: 'error', ...errorMessage(error, 'Could not resend the email.') });
         } finally {
@@ -108,7 +161,7 @@ function AdminPanel() {
     };
 
     const handleDelete = async (uploadId) => {
-        if (!confirm(`⚠️ WARNING: This will permanently delete upload #${uploadId} and all associated student data. This action cannot be undone. \n\nAre you sure you want to proceed?`)) {
+        if (!confirm(`Delete upload #${uploadId}, its student data and its report? This cannot be undone.`)) {
             return;
         }
 
@@ -120,7 +173,7 @@ function AdminPanel() {
 
             setMessage({
                 type: 'success',
-                text: `🗑️ Upload #${uploadId} and all associated data deleted successfully.`
+                text: `Upload #${uploadId} deleted.`
             });
 
             fetchUploads();
@@ -136,6 +189,20 @@ function AdminPanel() {
             });
         } finally {
             setProcessing(false);
+        }
+    };
+
+    // Makes the report card for an upload that is still waiting, and downloads it to check
+    const handlePreview = async (uploadId) => {
+        setBusyId(uploadId);
+        setMessage(null);
+        try {
+            await api.post(`/upload/${uploadId}/preview`);
+            await downloadReport(uploadId);
+        } catch (error) {
+            setMessage({ type: 'error', ...errorMessage(error, `Could not make the report card for upload #${uploadId}.`) });
+        } finally {
+            setBusyId(null);
         }
     };
 
@@ -155,16 +222,6 @@ function AdminPanel() {
             'COMPLETED': 'badge-completed'
         };
         return badges[status] || 'badge-pending';
-    };
-
-    const getStatusIcon = (status) => {
-        const icons = {
-            'PENDING': '⏳',
-            'APPROVED': '✅',
-            'REJECTED': '❌',
-            'COMPLETED': '🎉'
-        };
-        return icons[status] || '📄';
     };
 
     const filteredUploads = uploads.filter(upload => {
@@ -199,7 +256,7 @@ function AdminPanel() {
     const handleBulkDelete = async () => {
         if (selectedIds.length === 0) return;
 
-        if (!confirm(`⚠️ WARNING: This will permanently delete ${selectedIds.length} selected uploads and all associated student data. \n\nAre you sure you want to proceed?`)) {
+        if (!confirm(`Delete ${selectedIds.length} uploads, their student data and their reports? This cannot be undone.`)) {
             return;
         }
 
@@ -213,7 +270,7 @@ function AdminPanel() {
 
             setMessage({
                 type: 'success',
-                text: `🗑️ ${selectedIds.length} uploads deleted successfully.`
+                text: `${selectedIds.length} uploads deleted.`
             });
 
             setSelectedIds([]);
@@ -231,240 +288,196 @@ function AdminPanel() {
 
     if (loading) {
         return (
-            <div className="container" style={{ textAlign: 'center', padding: '4rem' }}>
-                <div className="spinner" style={{ width: '50px', height: '50px', margin: '0 auto' }}></div>
-                <p style={{ marginTop: '1rem' }}>Loading uploads...</p>
+            <div className="container">
+                <div className="card">
+                    <div className="flex flex-col gap-xs">
+                        <div className="skeleton" style={{ width: '40%' }} />
+                        <div className="skeleton" style={{ width: '75%' }} />
+                        <div className="skeleton" style={{ width: '60%' }} />
+                    </div>
+                </div>
             </div>
         );
     }
 
+    const counts = { ALL: stats.total, PENDING: stats.pending, APPROVED: stats.approved, COMPLETED: stats.completed, REJECTED: stats.rejected };
+    const small = 'btn-sm';
+
+    // The buttons for one upload, the main action first. Used in the table and in the details panel.
+    const actionsFor = (upload, { inPanel = false } = {}) => (
+        <>
+            {upload.status === 'PENDING' && (
+                <>
+                    <button className={`btn btn-success ${small}`} onClick={() => handleApproval(upload.upload_id, 'APPROVED')} disabled={processing}>
+                        Approve
+                    </button>
+                    <button className={`btn btn-outline-danger ${small}`} onClick={() => handleApproval(upload.upload_id, 'REJECTED')} disabled={processing}>
+                        Reject
+                    </button>
+                    {inPanel && <button
+                        className={`btn btn-secondary ${small}`}
+                        onClick={() => handlePreview(upload.upload_id)}
+                        disabled={processing || busyId === upload.upload_id}
+                        title="Make the report card and download it, to check it before approving"
+                    >
+                        {busyId === upload.upload_id ? <span className="spinner"></span> : <EyeIcon className="btn-icon" />} Preview report card
+                    </button>}
+                </>
+            )}
+            {upload.status === 'APPROVED' && upload.email_status !== 'SENT' && (
+                <button className={`btn btn-primary ${small}`} onClick={() => handleResendEmail(upload.upload_id)} disabled={processing}>
+                    <RetryIcon className="btn-icon" /> Retry email
+                </button>
+            )}
+            {['APPROVED', 'COMPLETED'].includes(upload.status) && (
+                <button className={`btn btn-secondary ${small}`} onClick={() => handleDownload(upload.upload_id)} title="Download the report PDF">
+                    <DownloadIcon className="btn-icon" /> PDF
+                </button>
+            )}
+            {!inPanel && (
+                <button className={`btn btn-secondary ${small}`} onClick={() => viewUploadDetails(upload.upload_id)}>
+                    View <ChevronIcon className="btn-icon" />
+                </button>
+            )}
+            <button
+                className={`btn btn-outline-danger ${small} ${inPanel ? '' : 'btn-square'}`}
+                onClick={() => handleDelete(upload.upload_id)}
+                disabled={processing}
+                title="Delete this upload"
+                aria-label={`Delete upload ${upload.upload_id}`}
+            >
+                <TrashIcon className="btn-icon" />{inPanel && ' Delete'}
+            </button>
+        </>
+    );
+
+    const statusCell = (upload) => {
+        const note = ['APPROVED', 'COMPLETED'].includes(upload.status)
+            ? EMAIL_NOTES[upload.email_status] || EMAIL_NOTES.NOT_SENT
+            : null;
+        return (
+            <>
+                <span className={`badge ${getStatusBadge(upload.status)}`}>
+                    {STATUS_LABELS[upload.status] || upload.status}
+                </span>
+                {busyId === upload.upload_id && (
+                    <div className="cell-sub"><span className="spinner"></span> Working…</div>
+                )}
+                {busyId !== upload.upload_id && note && (
+                    <div className={`cell-sub tone-${note.tone}`} title={upload.email_error || ''}>{note.text}</div>
+                )}
+                {upload.status === 'REJECTED' && upload.notes && (
+                    <div className="cell-sub" title={upload.notes}>{upload.notes}</div>
+                )}
+            </>
+        );
+    };
+
     return (
         <div className="container">
-            <div className="card">
-                <div className="card-header">
-                    <h1 className="card-title">🛡️ NSF Admin Panel</h1>
-                    <p>Review and approve school data uploads</p>
+            <div className="page-head">
+                <div>
+                    <p className="eyebrow">NSF admin</p>
+                    <h1>Review uploads</h1>
+                    <p>Check each upload and preview its report card, then approve it: the report card is emailed to the principal.</p>
                 </div>
+            </div>
 
+            <div className="stats">
+                <Stat value={stats.total} label="Total uploads" kind="total" filter="ALL" active={filter === 'ALL'} onSelect={setFilter} />
+                <Stat value={stats.pending} label="Waiting for review" kind="pending" filter="PENDING" active={filter === 'PENDING'} onSelect={setFilter} />
+                <Stat value={stats.approved} label="Approved" kind="approved" filter="APPROVED" active={filter === 'APPROVED'} onSelect={setFilter} />
+                <Stat value={stats.completed} label="Report delivered" kind="completed" filter="COMPLETED" active={filter === 'COMPLETED'} onSelect={setFilter} />
+                <Stat value={stats.rejected} label="Rejected" kind="rejected" filter="REJECTED" active={filter === 'REJECTED'} onSelect={setFilter} />
+            </div>
+
+            <div className="card">
                 <Alert message={message} />
 
-                {/* Statistics Cards */}
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1rem', marginBottom: '2rem' }}>
-                    <div className="card" style={{ textAlign: 'center', padding: '1.5rem' }}>
-                        <div style={{ fontSize: '2rem' }}>📊</div>
-                        <h3 style={{ fontSize: '2rem', margin: '0.5rem 0' }}>{stats.total}</h3>
-                        <p style={{ color: 'var(--text-muted)', margin: 0 }}>Total Uploads</p>
-                    </div>
-                    <div className="card" style={{ textAlign: 'center', padding: '1.5rem', borderColor: 'var(--warning)' }}>
-                        <div style={{ fontSize: '2rem' }}>⏳</div>
-                        <h3 style={{ fontSize: '2rem', margin: '0.5rem 0', color: 'var(--warning)' }}>{stats.pending}</h3>
-                        <p style={{ color: 'var(--text-muted)', margin: 0 }}>Pending</p>
-                    </div>
-                    <div className="card" style={{ textAlign: 'center', padding: '1.5rem', borderColor: 'var(--success)' }}>
-                        <div style={{ fontSize: '2rem' }}>✅</div>
-                        <h3 style={{ fontSize: '2rem', margin: '0.5rem 0', color: 'var(--success)' }}>{stats.approved}</h3>
-                        <p style={{ color: 'var(--text-muted)', margin: 0 }}>Approved</p>
-                    </div>
-                    <div className="card" style={{ textAlign: 'center', padding: '1.5rem', borderColor: 'var(--info)' }}>
-                        <div style={{ fontSize: '2rem' }}>🎉</div>
-                        <h3 style={{ fontSize: '2rem', margin: '0.5rem 0', color: 'var(--info)' }}>{stats.completed}</h3>
-                        <p style={{ color: 'var(--text-muted)', margin: 0 }}>Completed</p>
-                    </div>
-                </div>
-
-                {/* Filter Buttons */}
-                <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '1rem', flexWrap: 'wrap' }}>
-                    <button
-                        className={`btn ${filter === 'ALL' ? 'btn-primary' : 'btn-secondary'}`}
-                        onClick={() => setFilter('ALL')}
-                    >
-                        All ({uploads.length})
-                    </button>
-                    <button
-                        className={`btn ${filter === 'PENDING' ? 'btn-primary' : 'btn-secondary'}`}
-                        onClick={() => setFilter('PENDING')}
-                    >
-                        ⏳ Pending ({stats.pending})
-                    </button>
-                    <button
-                        className={`btn ${filter === 'APPROVED' ? 'btn-primary' : 'btn-secondary'}`}
-                        onClick={() => setFilter('APPROVED')}
-                    >
-                        ✅ Approved ({stats.approved})
-                    </button>
-                    <button
-                        className={`btn ${filter === 'COMPLETED' ? 'btn-primary' : 'btn-secondary'}`}
-                        onClick={() => setFilter('COMPLETED')}
-                    >
-                        🎉 Completed ({stats.completed})
-                    </button>
-                    <button
-                        className={`btn ${filter === 'REJECTED' ? 'btn-primary' : 'btn-secondary'}`}
-                        onClick={() => setFilter('REJECTED')}
-                    >
-                        ❌ Rejected ({stats.rejected})
-                    </button>
-                </div>
-
-                {/* Bulk Actions */}
-                {selectedIds.length > 0 && (
-                    <div style={{
-                        backgroundColor: 'rgba(239, 68, 68, 0.1)',
-                        padding: '1rem',
-                        borderRadius: '8px',
-                        marginBottom: '1rem',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        border: '1px solid var(--danger)'
-                    }}>
-                        <span style={{ color: 'var(--danger)', fontWeight: 'bold' }}>
-                            {selectedIds.length} items selected
-                        </span>
+                <div className="tabs" role="tablist">
+                    {FILTERS.map(f => (
                         <button
-                            className="btn btn-danger"
-                            onClick={handleBulkDelete}
-                            disabled={processing}
+                            key={f}
+                            role="tab"
+                            aria-selected={filter === f}
+                            className={`tab ${filter === f ? 'active' : ''}`}
+                            onClick={() => setFilter(f)}
                         >
-                            🗑️ Delete Selected
+                            {f === 'ALL' ? 'All' : STATUS_LABELS[f]}<span className="count">{counts[f]}</span>
+                        </button>
+                    ))}
+                </div>
+
+                {selectedIds.length > 0 && (
+                    <div className="bulk-bar">
+                        <span>{selectedIds.length} selected</span>
+                        <button className={`btn btn-danger ${small}`} onClick={handleBulkDelete} disabled={processing}>
+                            Delete selected
                         </button>
                     </div>
                 )}
 
-                {/* Uploads Table */}
                 <div className="table-container">
-                    <table>
+                    <table className="rows-animate uploads-table" key={filter}>
                         <thead>
                             <tr>
-                                <th>
+                                <th className="col-check">
                                     <input
                                         type="checkbox"
+                                        aria-label="Select all"
                                         onChange={handleSelectAll}
                                         checked={selectedIds.length === filteredUploads.length && filteredUploads.length > 0}
                                     />
                                 </th>
-                                <th>ID</th>
-                                <th>School</th>
-                                <th>File Name</th>
-                                <th>Students</th>
+                                <th>School and upload</th>
+                                <th>Test and file</th>
+                                <th className="num">Students</th>
                                 <th>Status</th>
-                                <th>Principal Email</th>
-                                <th>Uploaded</th>
-                                <th>Actions</th>
+                                <th className="col-actions">Actions</th>
                             </tr>
                         </thead>
                         <tbody>
                             {filteredUploads.length === 0 ? (
                                 <tr>
-                                    <td colSpan="9" style={{ textAlign: 'center', padding: '2rem' }}>
-                                        No uploads found
+                                    <td colSpan="6">
+                                        <div className="empty-state"><InboxIcon /><div>No uploads here.</div></div>
                                     </td>
                                 </tr>
                             ) : (
-                                filteredUploads.map(upload => (
-                                    <tr key={upload.upload_id}>
-                                        <td>
+                                filteredUploads.map((upload, i) => (
+                                    <tr
+                                        key={upload.upload_id}
+                                        style={{ '--i': i }}
+                                        className={[
+                                            'clickable',
+                                            busyId === upload.upload_id ? 'row-busy' : '',
+                                            selectedUpload?.upload_id === upload.upload_id ? 'is-open' : ''
+                                        ].join(' ')}
+                                        onClick={(e) => {
+                                            // Buttons and checkboxes do their own thing; the rest of the row opens the details
+                                            if (!e.target.closest('button, input, a')) viewUploadDetails(upload.upload_id);
+                                        }}
+                                    >
+                                        <td className="col-check">
                                             <input
                                                 type="checkbox"
+                                                aria-label={`Select upload ${upload.upload_id}`}
                                                 checked={selectedIds.includes(upload.upload_id)}
                                                 onChange={() => handleSelectOne(upload.upload_id)}
                                             />
                                         </td>
-                                        <td>#{upload.upload_id}</td>
-                                        <td>
-                                            <strong>{upload.school_name}</strong>
-                                            <br />
-                                            <small style={{ color: 'var(--text-muted)' }}>{upload.school_id}</small>
-                                        </td>
-                                        <td>{upload.file_name}</td>
-                                        <td>{upload.total_students}</td>
-                                        <td>
-                                            <span className={`badge ${getStatusBadge(upload.status)}`}>
-                                                {getStatusIcon(upload.status)} {upload.status}
-                                            </span>
-                                            {upload.status === 'REJECTED' && upload.notes && (
-                                                <div><small style={{ color: 'var(--text-muted)' }}>{upload.notes}</small></div>
-                                            )}
+                                        <td className="col-school">
+                                            <div className="cell-title">{upload.school_name}</div>
+                                            <div className="cell-sub nowrap">#{upload.upload_id} · {formatDate(upload.uploaded_at)}</div>
                                         </td>
                                         <td>
-                                            {(() => {
-                                                const label = EMAIL_LABELS[upload.email_status] || EMAIL_LABELS.NOT_SENT;
-                                                return (
-                                                    <span className={`badge ${label.badge}`} title={upload.email_error || ''}>
-                                                        {label.text}
-                                                    </span>
-                                                );
-                                            })()}
+                                            <div className={upload.key_name ? 'cell-title' : 'cell-title muted'}>{upload.key_name || 'Scores file'}</div>
+                                            <div className="cell-sub truncate" title={upload.file_name}>{upload.file_name}</div>
                                         </td>
-                                        <td>{new Date(upload.uploaded_at).toLocaleString()}</td>
-                                        <td>
-                                            {busyId === upload.upload_id && (
-                                                <div style={{ marginBottom: '0.5rem', color: 'var(--text-muted)' }}>
-                                                    <span className="spinner"></span> Generating report...
-                                                </div>
-                                            )}
-                                            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-                                                <button
-                                                    className="btn btn-secondary"
-                                                    onClick={() => viewUploadDetails(upload.upload_id)}
-                                                    style={{ padding: '0.5rem 1rem', fontSize: '0.875rem' }}
-                                                >
-                                                    👁️ View Details
-                                                </button>
-                                                {['APPROVED', 'COMPLETED'].includes(upload.status) && (
-                                                    <button
-                                                        className="btn btn-primary"
-                                                        onClick={() => handleDownload(upload.upload_id)}
-                                                        style={{ padding: '0.5rem 1rem', fontSize: '0.875rem' }}
-                                                    >
-                                                        📊 Download PDF
-                                                    </button>
-                                                )}
-                                                {upload.status === 'APPROVED' && upload.email_status !== 'SENT' && (
-                                                    <button
-                                                        className="btn btn-secondary"
-                                                        onClick={() => handleResendEmail(upload.upload_id)}
-                                                        disabled={processing}
-                                                        style={{ padding: '0.5rem 1rem', fontSize: '0.875rem' }}
-                                                    >
-                                                        📧 Retry email
-                                                    </button>
-                                                )}
-                                                {upload.status === 'PENDING' && (
-                                                    <>
-                                                        <button
-                                                            className="btn btn-success"
-                                                            onClick={() => handleApproval(upload.upload_id, 'APPROVED')}
-                                                            disabled={processing}
-                                                            style={{ padding: '0.5rem 1rem', fontSize: '0.875rem' }}
-                                                        >
-                                                            ✅ Approve
-                                                        </button>
-                                                        <button
-                                                            className="btn btn-danger"
-                                                            onClick={() => handleApproval(upload.upload_id, 'REJECTED')}
-                                                            disabled={processing}
-                                                            style={{ padding: '0.5rem 1rem', fontSize: '0.875rem' }}
-                                                        >
-                                                            ❌ Reject
-                                                        </button>
-                                                    </>
-                                                )}
-                                                <button
-                                                    className="btn btn-danger"
-                                                    onClick={() => handleDelete(upload.upload_id)}
-                                                    disabled={processing}
-                                                    style={{
-                                                        padding: '0.5rem 1rem',
-                                                        fontSize: '0.875rem',
-                                                        backgroundColor: 'transparent',
-                                                        border: '1px solid #ef4444',
-                                                        color: '#ef4444'
-                                                    }}
-                                                >
-                                                    🗑️ Delete
-                                                </button>
-                                            </div>
+                                        <td className="num">{upload.total_students}</td>
+                                        <td>{statusCell(upload)}</td>
+                                        <td className="col-actions">
+                                            <div className="row-actions">{actionsFor(upload)}</div>
                                         </td>
                                     </tr>
                                 ))
@@ -474,81 +487,69 @@ function AdminPanel() {
                 </div>
             </div>
 
-            {/* Upload Details Modal */}
             {selectedUpload && (
-                <div className="card" style={{ marginTop: '2rem' }}>
-                    <div className="card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <div>
-                            <h2 className="card-title">📄 Upload Details - #{selectedUpload.upload_id}</h2>
-                            <p>{selectedUpload.school_name}</p>
+                <div className="drawer-backdrop" onClick={closeDetails}>
+                    <aside
+                        className="drawer"
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby="drawer-title"
+                        key={selectedUpload.upload_id}
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <div className="drawer-head">
+                            <div>
+                                <p className="eyebrow">Upload #{selectedUpload.upload_id}</p>
+                                <h2 id="drawer-title">{selectedUpload.school_name}</h2>
+                                <div className="small muted">
+                                    {selectedUpload.key_name || 'Scores file (no answer key)'} · {selectedUpload.file_name}
+                                </div>
+                            </div>
+                            <button ref={closeButtonRef} className={`btn btn-secondary ${small}`} onClick={closeDetails}>
+                                Close
+                            </button>
                         </div>
-                        <button
-                            className="btn btn-secondary"
-                            onClick={() => {
-                                setSelectedUpload(null);
-                                setStudents([]);
-                            }}
-                        >
-                            ✕ Close
-                        </button>
-                    </div>
 
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: '1rem', marginBottom: '1.5rem' }}>
-                        <div>
-                            <strong>School ID:</strong> {selectedUpload.school_id}
-                        </div>
-                        <div>
-                            <strong>Principal Email:</strong> {selectedUpload.principal_email}
-                        </div>
-                        <div>
-                            <strong>District:</strong> {selectedUpload.district || 'N/A'}
-                        </div>
-                        <div>
-                            <strong>Total Students:</strong> {selectedUpload.total_students}
-                        </div>
-                        <div>
-                            <strong>Status:</strong>{' '}
-                            <span className={`badge ${getStatusBadge(selectedUpload.status)}`}>
-                                {selectedUpload.status}
-                            </span>
-                        </div>
-                        <div>
-                            <strong>Uploaded:</strong> {new Date(selectedUpload.uploaded_at).toLocaleString()}
-                        </div>
-                    </div>
+                        <div className="drawer-body">
+                            <dl className="facts">
+                                <div><dt>Status</dt><dd>{statusCell(selectedUpload)}</dd></div>
+                                <div><dt>Students</dt><dd>{selectedUpload.total_students}</dd></div>
+                                <div><dt>Uploaded</dt><dd>{formatDate(selectedUpload.uploaded_at)}</dd></div>
+                                <div><dt>School ID</dt><dd>{selectedUpload.school_id}</dd></div>
+                                <div><dt>District</dt><dd>{selectedUpload.district || '—'}</dd></div>
+                                <div><dt>Principal email</dt><dd className="break">{selectedUpload.principal_email}</dd></div>
+                            </dl>
+                            {selectedUpload.email_error && selectedUpload.email_status !== 'SENT' && (
+                                <div className="alert alert-warning small">Last email attempt: {selectedUpload.email_error}</div>
+                            )}
 
-                    <h3>Student Data Preview</h3>
-                    <div className="table-container">
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>Student Name</th>
-                                    <th>Class</th>
-                                    <th>Roll Number</th>
-                                    <th>Responses</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                {students.slice(0, 10).map((student, index) => (
-                                    <tr key={index}>
-                                        <td>{student.student_name}</td>
-                                        <td>{student.class}</td>
-                                        <td>{student.roll_number}</td>
-                                        <td>
-                                            <small style={{ color: 'var(--text-muted)' }}>
-                                                {Object.keys(JSON.parse(student.response_data || '{}')).length} fields
-                                            </small>
-                                        </td>
-                                    </tr>
-                                ))}
-                            </tbody>
-                        </table>
-                    </div>
-                    {students.length > 10 && (
-                        <p style={{ textAlign: 'center', color: 'var(--text-muted)', marginTop: '1rem' }}>
-                            Showing 10 of {students.length} students
-                        </p>
-                    )}
+                            <h3 className="drawer-section">Students</h3>
+                            <div className="table-container">
+                                <table className="rows-animate">
+                                    <thead>
+                                        <tr>
+                                            <th>Roll no.</th>
+                                            <th>Name</th>
+                                            <th>Class</th>
+                                            <th className="num">Score</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {students.map((student, index) => (
+                                            <tr key={student.student_id || index} style={{ '--i': index }}>
+                                                <td>{student.roll_number}</td>
+                                                <td>{student.student_name}</td>
+                                                <td>{student.class}</td>
+                                                <td className="num">{scoreOf(student)}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <div className="drawer-foot">{actionsFor(selectedUpload, { inPanel: true })}</div>
+                    </aside>
                 </div>
             )}
         </div>

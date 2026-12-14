@@ -2,8 +2,12 @@ import { useState } from 'react';
 import { BrowserRouter as Router, Routes, Route, Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { session } from './lib/api';
 import Login from './components/Login';
-import SchoolUpload from './components/SchoolUpload';
+import UploadAnswers from './components/UploadAnswers';
+import SchoolReports from './components/SchoolReports';
+import DeliveryStatus from './components/DeliveryStatus';
 import AdminPanel from './components/AdminPanel';
+import AnswerKeys from './components/AnswerKeys';
+import nsfLogo from './assets/nsf-logo.png';
 
 function Navigation({ user, onLogout }) {
     const location = useLocation();
@@ -24,18 +28,29 @@ function Navigation({ user, onLogout }) {
     return (
         <nav className="nav">
             <div className="nav-container">
-                <div className="nav-brand">📊 NSF School Reports</div>
+                <Link to="/" className="nav-brand" aria-label="NSF School Reports home">
+                    <img src={nsfLogo} alt="NorthSouth Foundation" />
+                    <span className="nav-brand-text">
+                        School Reports
+                        <small>Assessment results and school report cards</small>
+                    </span>
+                </Link>
                 {user && (
                     <ul className="nav-links">
-                        {link('/', 'School Upload')}
-                        {user.role === 'admin' && link('/admin', 'Admin Panel')}
-                        <li>
-                            <span className="nav-link" style={{ cursor: 'default' }}>
-                                👤 {user.username}{user.school_name ? ` · ${user.school_name}` : ''}
-                            </span>
+                        {user.role === 'admin' ? (
+                            <>
+                                {link('/status', 'Delivery status')}
+                                {link('/upload', 'Upload')}
+                                {link('/admin', 'Review uploads')}
+                                {link('/keys', 'Answer keys')}
+                            </>
+                        ) : link('/', 'Report cards')}
+                        <li className="nav-user">
+                            <span className="avatar" aria-hidden="true">{user.username.slice(0, 1)}</span>
+                            <span>{user.username}{user.school_name ? ` · ${user.school_name}` : ''}</span>
                         </li>
                         <li>
-                            <button className="btn btn-secondary" onClick={logout} style={{ padding: '0.4rem 0.9rem' }}>
+                            <button className="btn btn-secondary btn-sm" onClick={logout}>
                                 Log out
                             </button>
                         </li>
@@ -61,9 +76,13 @@ function App() {
         <Router>
             <Navigation user={user} onLogout={() => setUser(null)} />
             <Routes>
-                <Route path="/login" element={user ? <Navigate to={user.role === 'admin' ? '/admin' : '/'} replace /> : <Login onLogin={setUser} />} />
-                <Route path="/" element={<RequireRole user={user}><SchoolUpload user={user} /></RequireRole>} />
+                <Route path="/login" element={user ? <Navigate to={user.role === 'admin' ? '/status' : '/'} replace /> : <Login onLogin={setUser} />} />
+                {/* Admins start on the delivery status; a school account sees its report cards */}
+                <Route path="/" element={<RequireRole user={user}>{user?.role === 'admin' ? <Navigate to="/status" replace /> : <SchoolReports user={user} />}</RequireRole>} />
+                <Route path="/status" element={<RequireRole user={user} roles={['admin']}><DeliveryStatus /></RequireRole>} />
+                <Route path="/upload" element={<RequireRole user={user} roles={['admin']}><UploadAnswers /></RequireRole>} />
                 <Route path="/admin" element={<RequireRole user={user} roles={['admin']}><AdminPanel /></RequireRole>} />
+                <Route path="/keys" element={<RequireRole user={user} roles={['admin']}><AnswerKeys /></RequireRole>} />
                 <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
         </Router>

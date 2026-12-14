@@ -1,14 +1,19 @@
-# School Data Upload & Principal Report Cards
+# School Assessment Results & School Report Cards
 
-Schools upload their students' Excel results. An NSF admin reviews each upload and approves or rejects it.
-On approval, the server generates a PDF report card, and an n8n workflow emails it to the school's principal.
+NSF admins add an **answer key** for each test (60 questions: 20 each for Math, Science and English). For each school,
+an admin downloads the test's answer sheet, enters the option each student chose (A/B/C/D) and uploads it; the server
+marks every answer against the key. The admin previews the school's report card and approves it, and the server emails
+the PDF report card to the principal through Gmail. The **Delivery status** page shows which schools have received
+their report card, and on which date. Schools do not upload; a school login can only download its own approved report
+cards.
 
 ```
-School logs in → uploads Excel → checked row by row → PENDING
+Admin adds the answer key for a test
+Admin chooses school + test → downloads the answer sheet → fills it in → uploads → checked and marked → PENDING
                                                          │
-NSF admin reviews ──── reject (with a reason the school sees) → REJECTED
+Admin previews the report card ── reject (with a note) → REJECTED
         │
-        └─ approve → PDF generated → n8n emails principal → APPROVED → n8n confirms → COMPLETED
+        └─ approve → PDF report card → APPROVED → emailed to the principal (Gmail) → COMPLETED (delivered, dated)
 ```
 
 ## What's in the repository
@@ -16,11 +21,11 @@ NSF admin reviews ──── reject (with a reason the school sees) → REJECT
 | Folder | What it is |
 |---|---|
 | `backend/` | Node/Express API, SQLite database, PDF generation (Puppeteer), upload checks |
-| `backend/report-template/` | The page that is rendered into the PDF report |
-| `frontend/` | React app: login, school upload page, admin panel |
-| `n8n/` | n8n workflows: notify the admin of uploads, email the principal the report |
+| `backend/report-template/` | The page that is rendered into the PDF report card |
+| `backend/report-stats.js` | The numbers on the report card (see "The school report card" below) |
+| `frontend/` | React app: delivery status, upload, review, answer keys; a read-only report list for school logins |
+| `templates/` | The Excel templates to share: the answer key template, and a sample answer sheet |
 | `database/` | Schema for MySQL/PostgreSQL (the backend itself uses SQLite) |
-| `templates/` | Example Excel file |
 | `report card/Viswam/` | A separate design prototype of a richer report card; not wired into the app |
 
 ## Running it locally
@@ -59,9 +64,12 @@ npm run dev
 
 Open http://localhost:5173 and log in as the admin.
 
-### 3. School accounts
+### 3. Schools and school accounts
 
-Each school gets its own login, which can only see and upload for that school:
+Add schools on the **Delivery status** page (*Add school*: ID, name, principal email, district); the pencil on each row
+edits them. The report card is emailed to the principal email given there.
+
+School logins are optional. One can only see and download its own school's report cards, once approved:
 
 ```bash
 cd backend
@@ -71,14 +79,88 @@ node scripts/create-user.js admin  another-admin
 
 Admins can also create accounts through `POST /api/users` (see [docs/API.md](docs/API.md)).
 
-### 4. n8n (emails)
+### 4. Email (Gmail)
 
-Without n8n, everything works except emails: approvals succeed, and the admin panel shows the email as not sent, with a **Retry email** button.
-To set up emails, see [docs/N8N_SETUP.md](docs/N8N_SETUP.md).
+The backend sends the report card itself, through a Gmail or Google Workspace account (free; Gmail allows about 500
+emails a day, Workspace 2,000): to the school's principal when an upload is approved, with the PDF attached. Once it has
+gone, the upload is **COMPLETED** and the Delivery status page shows the date and time it was delivered.
 
-## Excel file format
+To set it up:
 
-The first sheet is read; row 1 holds the column names. Column names are matched loosely, so `ROLL NO`, `Roll No.` and `roll_number` are all accepted.
+1. Use the Google account the emails should come from (best: a shared one such as reports@ your organisation, not a
+   personal one).
+2. Turn on 2-Step Verification for it: https://myaccount.google.com/security
+3. Create an app password at https://myaccount.google.com/apppasswords (name it "School Reports"). Google shows 16
+   letters; copy them. On a Workspace account, an administrator may need to allow app passwords first.
+4. In `backend/.env`:
+   ```
+   SMTP_USER=reports@your-domain.org
+   SMTP_PASS=abcd efgh ijkl mnop
+   ADMIN_EMAIL=the-admin@your-domain.org     # where the test email goes by default
+   ```
+5. Check it: `cd backend` then `npm run email:test -- you@your-domain.org`. Restart the backend so it picks up the settings.
+
+Without these settings everything else still works: approvals succeed, and the admin panel shows the email as
+"Not sent (email off)", with a **Retry email** button. If Gmail refuses a message (wrong app password, no internet),
+the admin sees why and can retry. To use another provider instead of Gmail, also set `SMTP_HOST` and `SMTP_PORT`.
+
+The principal's email can also carry a download link, valid for 7 days. It is only added when `PUBLIC_BASE_URL` is a
+public address, since a `localhost` link would not work for the principal.
+
+## Excel templates
+
+Both templates are built by the server, so they always match the current code. You can download them from the site, or
+share the copies in `templates/` (re-create them with `node backend/scripts/export-templates.js`).
+
+| Template | Who fills it in | Where to get it |
+|---|---|---|
+| **Answer key** (`templates/NSF answer key template.xlsx`) | NSF admin, once per test | **Answer keys** page → *Answer key template* |
+| **Answer sheet** for one test | NSF admin, once per school | **Upload** page → choose the test → *Download answer sheet* (or **Answer keys** page → *Answer sheet*) |
+
+**Answer key** ("Answer Key" sheet): one row per question with `Question ID` (e.g. M1), `Subject`, `Skill / question`,
+`Correct answer` (A–E; several accepted answers as `B/C`) and `Marks` (default 1). It comes pre-filled with the Grade 7
+sample questions (60 rows, 20 per subject; the skills for questions 16–20 are left for you to write); change them to
+match the test. A key that does not have 20 questions per subject is saved with a warning. Upload it on the **Answer keys** page with a test name. A key is refused,
+with a list of rows to fix, if a Question ID is empty or repeated, a subject or correct answer is missing, an answer is not
+A–E, or marks are not a positive number. A key that has marked uploads cannot be deleted until those uploads are.
+
+**Answer sheet** ("Student Data" sheet): `ROLL NO`, `NAME`, `CLASS`, then one column per question code, with the skill in
+row 2. Pick the option each student chose from a dropdown (A–D, or A–E if the key uses E) and leave a cell empty if
+the question was not answered. On upload the server marks it: each student gets `<Subject> %` per subject, `% Score`
+overall, and 100 (right) or 0 (wrong) per question, so the report's average for a question is the % of students who got it
+right. The chosen options are stored too. An answer sheet is also refused if a question column is missing or a cell holds
+something other than an option letter. A student with no answers at all was absent: accepted with a warning, and left out
+of every average on the report card rather than counted as 0.
+
+## The school report card
+
+The PDF the principal receives (`backend/report-stats.js` works out the numbers, `backend/report-template/` draws them):
+
+1. **Overview**: school average, the median ("typical student"), students assessed and absent, the NSF average for the
+   same test; a few plain-language findings; how the students spread across four bands; each subject's average with
+   its best-answered question and the one to work on.
+2. **Strengths and next steps**: the five questions most students got right, the five to revisit first (with the wrong
+   answer most students chose, when one stands out), classes/sections side by side, and how to read the report.
+3. **Skill by skill**: every question, the share of students who got it right, and a 25% guessing line.
+4. **Student results**: every student's subject scores, overall score and band.
+
+How results are presented, so that low marks are shown fairly and usefully, never hidden or inflated:
+
+- **Absent students are left out** of averages (a blank answer sheet is not a score of 0), and counted separately.
+- **Bands, not fail grades**: Advanced (75%+), Proficient (50–74%), Developing (35–49%), Beginning (below 35%).
+- **Median next to the average**: a few very low scores pull the average down; the median shows the typical student.
+- **Compared with other NSF schools on the same test**, because 40% means more on a hard test. Shown only when at
+  least 3 schools' results are approved (so no single school's score can be worked out from it), each school counted
+  once. Schools are never ranked.
+- **Strengths first**, then focus areas; a wrong answer is pointed out only when more students chose it than the right
+  one, and at least 30% did (a shared misunderstanding, not guessing). A section is called the highest only when it
+  leads the next by 5 points or more.
+
+Files that already contain scores (no test chosen) are still accepted through the API, as before.
+
+### Student sheet rules (both kinds of upload)
+
+A sheet named "Student Data" is read if there is one, otherwise the first sheet. Row 1 holds the column names. Column names are matched loosely, so `ROLL NO`, `Roll No.` and `roll_number` are all accepted.
 
 | Column | Accepted names | Required |
 |---|---|---|
@@ -93,10 +175,10 @@ An upload is **rejected, with a list of the rows to fix**, if:
 - a row has neither a name nor a roll number,
 - a roll number appears twice in the same class,
 - a row's `school_id` is a different school,
-- a score is negative,
+- a score is negative (score files),
 - or the file has more than 5000 rows.
 
-A row whose roll number says `Question ID` is treated as a header-description row and skipped.
+A row whose roll number says `Question ID` or `Skill` is treated as a header-description row and skipped, and so are rows where every cell is empty (such as template rows below the last student).
 
 Only score columns are averaged in the report. Name, roll number, class, ID, serial-number and remarks columns never are.
 
@@ -107,13 +189,14 @@ cd backend
 npm test
 ```
 
-The tests run the real server against a temporary database, with a fake n8n server.
-They cover logins and roles, keeping schools' data apart, upload checks, PDF generation, the email/retry flow and the n8n callback. They take about 10 seconds.
+The tests run the real server against a temporary database, with a fake mail server, so no real email is sent.
+They cover logins and roles, keeping schools' data apart, upload checks, answer-key marking, the report card numbers, PDF generation, adding schools, the delivery status, and the emails (including a wrong password and retrying). They take about 10 seconds.
 
 ## Deploying
 
 - Put the backend behind HTTPS (e.g. nginx), and set `TRUST_PROXY=1` so rate limits see real client IPs.
 - Set `PUBLIC_BASE_URL` to the backend's public address; the PDF link in the principal's email uses it.
+- Some hosts block outgoing mail ports (465/587). Check that yours allows them, or the emails will fail with "Could not reach the mail server".
 - If the frontend is hosted separately (e.g. Vercel, using the root `vercel.json`), build it with
   `VITE_API_BASE_URL=https://your-backend.example.org`, and set the backend's `FRONTEND_URL` to the frontend's address (for CORS).
 - Only set `PUPPETEER_NO_SANDBOX=true` if Chrome cannot start in your Linux container.
@@ -124,5 +207,5 @@ They cover logins and roles, keeping schools' data apart, upload checks, PDF gen
 - **Logins:** passwords are stored as scrypt hashes, and sessions are signed tokens (8 hours by default). Each browser tab keeps its own session, which ends when the tab closes. Login attempts are limited to 10 per 15 minutes.
 - **Roles:** admins see everything; school accounts see only their own school. The server enforces this on every request.
 - **Report PDFs** are available only to a logged-in admin, to that school, or through the signed link in the principal's email. That link works for one PDF only and expires after 7 days.
-- **n8n** can mark an upload COMPLETED only with the one-time token it was sent for that upload.
+- **Emails** are built from data in the database, with every value shown as text. The Gmail app password stays in `backend/.env` and is never sent to the browser.
 - **Uploaded data** is shown as text in reports and never run as code. A Content-Security-Policy blocks scripts as a second safeguard, and the PDF renderer cannot reach other sites.
