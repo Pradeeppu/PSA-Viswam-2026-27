@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <title>Principal Report Card</title>
+    <style>
+        body {
+            font-family: Arial, Helvetica, sans-serif;
+            margin: 0;
+            padding: 0;
+        }
+
+        .page {
+            padding: 40px;
+            page-break-after: always;
+        }
+
+        h1,
+        h2 {
+            text-align: center;
+            margin-bottom: 20px;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 20px;
+        }
+
+        th,
+        td {
+            border: 1px solid #000;
+            padding: 12px;
+            text-align: center;
+        }
+
+        th {
+            background-color: #f0f0f0;
+        }
+
+        .info-table td {
+            text-align: left;
+        }
+
+        .signature-section {
+            margin-top: 60px;
+            display: flex;
+            justify-content: space-between;
+        }
+
+        .signature {
+            text-align: center;
+        }
+    </style>
+</head>
+
+<body>
+
+    <!-- PAGE 1 : SUBJECT AVERAGES -->
+    <div class="page" id="summary-page">
+        <h1 id="school-name">School Name</h1>
+        <h2>Principal Academic Summary</h2>
+
+        <table id="summary-table">
+            <tr>
+                <th>Subject</th>
+                <th>Average Marks</th>
+                <th>Grade</th>
+            </tr>
+            <!-- Rows will be injected here -->
+        </table>
+
+        <div class="signature-section">
+            <div class="signature">
+                _______________________<br>
+                Principal
+            </div>
+            <div class="signature">
+                Date: <span id="report-date">___________</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- PAGE 2 : STUDENT DETAILS TEMPLATE -->
+    <!-- We hide this initially and clone it for each student -->
+    <div class="page student-page-template" style="display: none;">
+        <h1>Student Details</h1>
+
+        <table class="info-table">
+            <tr>
+                <td><strong>Student Name</strong></td>
+                <td class="val-name"></td>
+            </tr>
+            <tr>
+                <td><strong>Roll Number</strong></td>
+                <td class="val-roll"></td>
+            </tr>
+            <tr>
+                <td><strong>Class / Section</strong></td>
+                <td class="val-class"></td>
+            </tr>
+            <!-- Dynamic rows will be appended here -->
+        </table>
+    </div>
+
+    <!-- Script is a separate file so the server's Content-Security-Policy can forbid inline scripts -->
+    <script src="report.js"></script>
+</body>
+
+</html>

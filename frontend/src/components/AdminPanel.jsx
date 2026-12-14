@@ -1,7 +1,5 @@
 import { useState, useEffect } from 'react';
-import axios from 'axios';
-
-const API_URL = '/api';
+import api, { downloadReport } from '../lib/api';
 
 function AdminPanel() {
     const [uploads, setUploads] = useState([]);
@@ -22,7 +20,7 @@ function AdminPanel() {
 
     const fetchUploads = async () => {
         try {
-            const response = await axios.get(`${API_URL}/uploads`);
+            const response = await api.get(`/uploads`);
             setUploads(response.data.uploads || []);
             setLoading(false);
         } catch (error) {
@@ -33,7 +31,7 @@ function AdminPanel() {
 
     const viewUploadDetails = async (uploadId) => {
         try {
-            const response = await axios.get(`${API_URL}/upload/${uploadId}`);
+            const response = await api.get(`/upload/${uploadId}`);
             setSelectedUpload(response.data.upload);
             setStudents(response.data.students || []);
         } catch (error) {
@@ -51,10 +49,10 @@ function AdminPanel() {
         setMessage(null);
 
         try {
-            await axios.post(`${API_URL}/approve-upload`, {
+            // The server records the logged-in admin as the reviewer
+            await api.post(`/approve-upload`, {
                 upload_id: uploadId,
-                status: status,
-                reviewed_by: 'NSF Admin'
+                status: status
             });
 
             setMessage({
@@ -85,7 +83,7 @@ function AdminPanel() {
         setMessage(null);
 
         try {
-            await axios.delete(`${API_URL}/upload/${uploadId}`);
+            await api.delete(`/upload/${uploadId}`);
 
             setMessage({
                 type: 'success',
@@ -105,6 +103,14 @@ function AdminPanel() {
             });
         } finally {
             setProcessing(false);
+        }
+    };
+
+    const handleDownload = async (uploadId) => {
+        try {
+            await downloadReport(uploadId);
+        } catch (error) {
+            setMessage({ type: 'error', text: `Could not download the report for upload #${uploadId}.` });
         }
     };
 
@@ -167,7 +173,7 @@ function AdminPanel() {
         setMessage(null);
 
         try {
-            await axios.post(`${API_URL}/uploads/bulk-delete`, {
+            await api.post(`/uploads/bulk-delete`, {
                 upload_ids: selectedIds
             });
 
@@ -350,23 +356,15 @@ function AdminPanel() {
                                                 >
                                                     👁️ View Details
                                                 </button>
-                                                <a
-                                                    href={`/report-card/index.html?id=${upload.upload_id}`}
-                                                    target="_blank"
-                                                    rel="noopener noreferrer"
-                                                    className="btn btn-secondary"
-                                                    style={{
-                                                        padding: '0.5rem 1rem',
-                                                        fontSize: '0.875rem',
-                                                        textDecoration: 'none',
-                                                        display: 'inline-flex',
-                                                        alignItems: 'center',
-                                                        backgroundColor: 'var(--primary)',
-                                                        color: 'white'
-                                                    }}
-                                                >
-                                                    📊 Open Report
-                                                </a>
+                                                {['APPROVED', 'COMPLETED'].includes(upload.status) && (
+                                                    <button
+                                                        className="btn btn-primary"
+                                                        onClick={() => handleDownload(upload.upload_id)}
+                                                        style={{ padding: '0.5rem 1rem', fontSize: '0.875rem' }}
+                                                    >
+                                                        📊 Download PDF
+                                                    </button>
+                                                )}
                                                 {upload.status === 'PENDING' && (
                                                     <>
                                                         <button

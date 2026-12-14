@@ -16,6 +16,9 @@ async function initDatabase() {
 
         console.log('✅ SQLite Database connected successfully');
 
+        // SQLite ignores FOREIGN KEY / ON DELETE CASCADE unless this is switched on per connection
+        await dbInstance.exec('PRAGMA foreign_keys = ON;');
+
         // Create tables if they don't exist
         await dbInstance.exec(`
             CREATE TABLE IF NOT EXISTS schools (
@@ -56,16 +59,28 @@ async function initDatabase() {
                 FOREIGN KEY (upload_id) REFERENCES uploads(upload_id) ON DELETE CASCADE,
                 FOREIGN KEY (school_id) REFERENCES schools(school_id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('admin', 'school')),
+                school_id TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (school_id) REFERENCES schools(school_id) ON DELETE CASCADE,
+                CHECK ((role = 'school' AND school_id IS NOT NULL) OR (role = 'admin' AND school_id IS NULL))
+            );
         `);
 
-        // Seed sample data if schools table is empty
+        // Seed sample data if schools table is empty.
+        // Emails use example.org (reserved, never delivered) so test approvals cannot email real people.
         const schoolsCount = await dbInstance.get('SELECT COUNT(*) as count FROM schools');
         if (schoolsCount.count === 0) {
             await dbInstance.exec(`
                 INSERT INTO schools (school_id, school_name, principal_email, district, address, phone) VALUES
-                ('SCH001', 'Green Valley High School', 'principal@greenvalley.edu', 'North District', '123 Education Lane', '+91-9876543210'),
-                ('SCH002', 'Sunrise Academy', 'jyothsnaangadi7@gmail.com', 'South District', '456 Learning Street', '+91-9876543211'),
-                ('SCH003', 'Bright Future School', 'pradeep.gadwal94@gmail.com', 'East District', '789 Knowledge Road', '+91-9876543212');
+                ('SCH001', 'Green Valley High School', 'principal.sch001@example.org', 'North District', '123 Education Lane', '+91-9876543210'),
+                ('SCH002', 'Sunrise Academy', 'principal.sch002@example.org', 'South District', '456 Learning Street', '+91-9876543211'),
+                ('SCH003', 'Bright Future School', 'principal.sch003@example.org', 'East District', '789 Knowledge Road', '+91-9876543212');
             `);
             console.log('🌱 Sample schools data seeded');
         }
@@ -149,15 +164,17 @@ const db = {
         }
     },
 
-    // Get all uploads
-    async getAllUploads() {
+    // Get all uploads, or only one school's when schoolId is given
+    async getAllUploads(schoolId = null) {
+        const where = schoolId ? 'WHERE u.school_id = ?' : '';
         const sql = `
             SELECT u.*, s.school_name, s.principal_email
             FROM uploads u
             LEFT JOIN schools s ON u.school_id = s.school_id
+            ${where}
             ORDER BY u.uploaded_at DESC
         `;
-        return await this.query(sql);
+        return await this.query(sql, schoolId ? [schoolId] : []);
     },
 
     // Get upload by ID
@@ -172,14 +189,50 @@ const db = {
         return rows[0];
     },
 
-    // Update upload status
-    async updateUploadStatus(uploadId, status, reviewedBy) {
+    // Move an upload from one status to another. Only succeeds if it is currently in `fromStatus`,
+    // so two requests can't both approve it and a REJECTED upload can't later be approved.
+    // Returns true if the status changed.
+    async transitionUploadStatus(uploadId, fromStatus, toStatus, reviewedBy) {
         const sql = `
-            UPDATE uploads 
+            UPDATE uploads
             SET status = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP
-            WHERE upload_id = ?
+            WHERE upload_id = ? AND status = ?
         `;
-        return await this.query(sql, [status, reviewedBy, uploadId]);
+        const result = await this.query(sql, [toStatus, reviewedBy, uploadId, fromStatus]);
+        return result.changes === 1;
+    },
+
+    // ---------- Schools ----------
+
+    async getSchools(schoolId = null) {
+        if (schoolId) {
+            return await this.query('SELECT school_id, school_name, district FROM schools WHERE school_id = ?', [schoolId]);
+        }
+        return await this.query('SELECT school_id, school_name, district FROM schools ORDER BY school_name');
+    },
+
+    // ---------- Users ----------
+
+    async getUserByUsername(username) {
+        const rows = await this.query('SELECT * FROM users WHERE username = ?', [username]);
+        return rows[0];
+    },
+
+    async countAdmins() {
+        const rows = await this.query("SELECT COUNT(*) AS count FROM users WHERE role = 'admin'");
+        return rows[0].count;
+    },
+
+    async createUser({ username, password_hash, role, school_id }) {
+        const result = await this.query(
+            'INSERT INTO users (username, password_hash, role, school_id) VALUES (?, ?, ?, ?)',
+            [username, password_hash, role, role === 'school' ? school_id : null]
+        );
+        return result.insertId;
+    },
+
+    async listUsers() {
+        return await this.query('SELECT user_id, username, role, school_id, created_at FROM users ORDER BY role, username');
     },
 
     // Get students by upload ID

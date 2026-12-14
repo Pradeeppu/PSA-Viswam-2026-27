@@ -48,9 +48,22 @@ CREATE TABLE IF NOT EXISTS students (
     INDEX idx_school_id (school_id)
 );
 
+-- Login accounts. Admins see everything; a school account is tied to one school.
+-- Create accounts with backend/scripts/create-user.js (passwords are stored as scrypt hashes).
+CREATE TABLE IF NOT EXISTS users (
+    user_id INT AUTO_INCREMENT PRIMARY KEY,
+    username VARCHAR(50) NOT NULL UNIQUE,
+    password_hash VARCHAR(255) NOT NULL,
+    role ENUM('admin', 'school') NOT NULL,
+    school_id VARCHAR(50) NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (school_id) REFERENCES schools(school_id) ON DELETE CASCADE,
+    CHECK ((role = 'school' AND school_id IS NOT NULL) OR (role = 'admin' AND school_id IS NULL))
+);
+
 -- Sample Schools Data (for testing)
 INSERT INTO schools (school_id, school_name, principal_email, district, address, phone) VALUES
-('SCH001', 'Green Valley High School', 'principal@greenvalley.edu', 'North District', '123 Education Lane', '+91-9876543210'),
-('SCH002', 'Sunrise Academy', 'principal@sunriseacademy.edu', 'South District', '456 Learning Street', '+91-9876543211'),
-('SCH003', 'Bright Future School', 'principal@brightfuture.edu', 'East District', '789 Knowledge Road', '+91-9876543212')
+('SCH001', 'Green Valley High School', 'principal.sch001@example.org', 'North District', '123 Education Lane', '+91-9876543210'),
+('SCH002', 'Sunrise Academy', 'principal.sch002@example.org', 'South District', '456 Learning Street', '+91-9876543211'),
+('SCH003', 'Bright Future School', 'principal.sch003@example.org', 'East District', '789 Knowledge Road', '+91-9876543212')
 ON DUPLICATE KEY UPDATE school_name = VALUES(school_name);

@@ -2,47 +2,62 @@ const puppeteer = require('puppeteer');
 const path = require('path');
 const fs = require('fs');
 
-async function generatePDF(uploadId, outputPath) {
-    const browser = await puppeteer.launch({
-        headless: "new",
-        args: ['--no-sandbox', '--disable-setuid-sandbox']
-    });
+// Where headless Chrome reaches this server. Always loopback; never a public URL.
+function internalBaseUrl() {
+    return process.env.INTERNAL_BASE_URL || `http://127.0.0.1:${process.env.PORT || 3000}`;
+}
+
+/**
+ * Renders the report page for one upload and saves it as a PDF.
+ * @param {number|string} uploadId
+ * @param {string} outputPath
+ * @param {string} renderToken short-lived token allowing this page to read only this upload's data
+ */
+async function generatePDF(uploadId, outputPath, renderToken) {
+    if (!renderToken) throw new Error('generatePDF needs a render token');
+
+    // Chrome's sandbox stays on unless explicitly turned off (only needed in some Linux containers run as root).
+    const args = process.env.PUPPETEER_NO_SANDBOX === 'true' ? ['--no-sandbox', '--disable-setuid-sandbox'] : [];
+    const browser = await puppeteer.launch({ headless: true, args });
 
     try {
         const page = await browser.newPage();
+        const base = internalBaseUrl();
+        const origin = new URL(base).origin;
 
-        // Construct the URL. In production/n8n, this would be the local server URL
-        // We assume the server is running on localhost:3000
-        const reportUrl = `http://localhost:3000/static/report.html?id=${uploadId}`;
-
-        console.log(`Distilling PDF from: ${reportUrl}`);
-
-        await page.goto(reportUrl, {
-            waitUntil: 'networkidle0',
-            timeout: 60000
+        // Only this server may be contacted. Anything else (e.g. a link smuggled in via uploaded data) is blocked.
+        await page.setRequestInterception(true);
+        page.on('request', (req) => {
+            const url = req.url();
+            if (url.startsWith('data:') || new URL(url).origin === origin) {
+                req.continue();
+            } else {
+                console.warn(`Blocked report request to ${url}`);
+                req.abort();
+            }
         });
 
-        // Set viewport size for A4
+        // Applies to the report-data fetch the page makes. The token is not put in the URL.
+        await page.setExtraHTTPHeaders({ Authorization: `Bearer ${renderToken}` });
+
         await page.setViewport({
             width: 794, // ~210mm at 96dpi
             height: 1123, // ~297mm at 96dpi
             deviceScaleFactor: 2
         });
 
-        // Add a small delay to ensure animations and charts are fully rendered
-        await new Promise(r => setTimeout(r, 2000));
+        const reportUrl = `${base}/report-template/report.html?id=${encodeURIComponent(uploadId)}`;
+        console.log(`Rendering PDF from: ${reportUrl}`);
+        await page.goto(reportUrl, { waitUntil: 'networkidle0', timeout: 60000 });
 
-        // Create PDF
+        // Give charts/fonts a moment to finish
+        await new Promise(r => setTimeout(r, 1000));
+
         await page.pdf({
             path: outputPath,
             format: 'A4',
             printBackground: true,
-            margin: {
-                top: '0mm',
-                right: '0mm',
-                bottom: '0mm',
-                left: '0mm'
-            }
+            margin: { top: '0mm', right: '0mm', bottom: '0mm', left: '0mm' }
         });
 
         console.log(`✅ PDF successfully generated at: ${outputPath}`);
@@ -55,24 +70,18 @@ async function generatePDF(uploadId, outputPath) {
     }
 }
 
-// CLI usage: node generate-pdf.js <uploadId> <outputPath>
+// CLI usage: node scripts/generate-pdf.js <uploadId> <outputPath>   (server must be running)
 if (require.main === module) {
-    const args = process.argv.slice(2);
-    if (args.length < 2) {
-        console.log('Usage: node generate-pdf.js <uploadId> <outputPath>');
+    require('dotenv').config({ path: path.resolve(__dirname, '..', '.env') });
+    const { issueRenderToken } = require('../auth');
+    const [uploadId, out] = process.argv.slice(2);
+    if (!uploadId || !out) {
+        console.log('Usage: node scripts/generate-pdf.js <uploadId> <outputPath>');
         process.exit(1);
     }
-
-    const uploadId = args[0];
-    const outputPath = path.resolve(args[1]);
-
-    // Ensure output directory exists
-    const dir = path.dirname(outputPath);
-    if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-    }
-
-    generatePDF(uploadId, outputPath)
+    const outputPath = path.resolve(out);
+    fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+    generatePDF(uploadId, outputPath, issueRenderToken(uploadId))
         .then(() => process.exit(0))
         .catch(() => process.exit(1));
 }

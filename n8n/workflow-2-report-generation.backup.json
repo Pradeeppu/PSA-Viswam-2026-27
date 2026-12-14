@@ -41,6 +41,10 @@
                         {
                             "name": "pdf_url",
                             "value": "={{ $json.body.pdf_url }}"
+                        },
+                        {
+                            "name": "callback_token",
+                            "value": "={{ $json.body.callback_token }}"
                         }
                     ]
                 },
@@ -109,7 +113,7 @@
                 "url": "http://localhost:3000/api/complete-upload",
                 "sendBody": true,
                 "specifyBody": "json",
-                "jsonBody": "={\n  \"upload_id\": {{ $('Extract_Data').item.json.upload_id }}\n}",
+                "jsonBody": "={{ JSON.stringify({ upload_id: Number($('Extract_Data').item.json.upload_id), callback_token: $('Extract_Data').item.json.callback_token }) }}",
                 "options": {}
             },
             "id": "update-status",
