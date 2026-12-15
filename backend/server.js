@@ -655,7 +655,8 @@ async function detectUpload(fileName) {
     } else if (tests.length > 1) {
         result.errors.push(`${tests.length} tests are called "${parsed.assessment}". Give them different names on the Answer keys page.`);
     } else {
-        result.errors.push(`No test is called "${parsed.assessment}". The name must match an answer key's name on the Answer keys page.`);
+        const names = keys.slice(0, 8).map(k => `"${k.name}"`).join(', ');
+        result.errors.push(`No test is called "${parsed.assessment}". Add its answer key with that name on the Answer keys page${keys.length ? `; the tests there now are ${names}${keys.length > 8 ? ' and more' : ''}` : ''}.`);
     }
     if (result.school && result.test) {
         result.earlier = (await db.getAllUploads(result.school.school_id))
