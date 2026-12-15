@@ -145,9 +145,9 @@ sheet with a "Skill" row 2 is still read). Pick the option each student chose fr
 the question was not answered.
 
 **File name**: name each filled answer sheet `<Assessment name>_<School code>_<Academic year>.xlsx`, for example
-`Sodhana 1_SCH001_2026-27.xlsx`. The upload reads the school and the test from the name, so nothing is chosen by hand:
+`Sodhana1_SCH001_2026-27.xlsx`. The upload reads the school and the test from the name, so nothing is chosen by hand:
 the assessment name must match the test's name on the Answer keys page (case, spaces and punctuation are ignored, so
-`Sodhana1` works too), the school code is the school's ID or its UDISE code, and the year is written like `2026-27`.
+`Sodhana 1` works too), the school code is the school's ID or its UDISE code, and the year is written like `2026-27`.
 Several files can be dropped at once; each shows the school, test and year it was matched to before it is uploaded, a
 file whose name does not match is stopped with the reason, and a file for a school and test that already has an upload
 is flagged (`backend/upload-name.js`).

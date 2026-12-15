@@ -674,7 +674,7 @@ app.get('/api/upload/detect', auth.requireRole('admin'), handle(async (req, res)
 }));
 
 // Upload a school's answer sheet (NSF staff do this; schools no longer upload).
-// The school and test come from the file name ("Sodhana 1_SCH001_2026-27.xlsx"); API callers
+// The school and test come from the file name ("Sodhana1_SCH001_2026-27.xlsx"); API callers
 // may instead send school_id (and key_id).
 app.post('/api/upload', auth.requireRole('admin'), upload.single('file'), handle(async (req, res) => {
     const filePath = req.file && req.file.path;

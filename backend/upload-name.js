@@ -1,11 +1,11 @@
 // Answer-sheet file names tell the upload which school and test they are for:
 //   <Assessment name>_<School code>_<Academic year>.xlsx
-//   e.g. "Sodhana 1_569542_2026-27.xlsx"
+//   e.g. "Sodhana1_569542_2026-27.xlsx"
 // The school code is the school's ID or its UDISE code. The assessment name is the name of the
-// test's answer key; case, spaces and punctuation are ignored ("Sodhana1" = "Sodhana 1").
+// test's answer key; case, spaces and punctuation are ignored ("Sodhana 1" = "Sodhana1").
 const path = require('path');
 
-const FORMAT = 'Assessment name_School code_Academic year.xlsx, for example "Sodhana 1_SCH001_2026-27.xlsx"';
+const FORMAT = 'Assessment name_School code_Academic year.xlsx, for example "Sodhana1_SCH001_2026-27.xlsx"';
 
 // For comparing names: lower case, letters and digits only
 const squash = (value) => String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');

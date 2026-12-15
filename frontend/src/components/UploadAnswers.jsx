@@ -50,7 +50,7 @@ function UploadAnswers() {
     }, []);
 
     const test = tests?.find(t => String(t.key_id) === sheetTest);
-    const exampleName = `${test ? test.name : 'Sodhana 1'}_${forSchool || 'SCH001'}_${year}.xlsx`;
+    const exampleName = `${test ? test.name : 'Sodhana1'}_${forSchool || 'SCH001'}_${year}.xlsx`;
 
     const update = (id, changes) => setItems(list => list.map(it => (it.id === id ? { ...it, ...changes } : it)));
 
