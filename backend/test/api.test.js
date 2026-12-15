@@ -1251,3 +1251,53 @@ test('server errors do not leak internals', async () => {
     assert.equal(r.status, 400);
     assert.ok(!/at |\\|\//.test(r.json.error));
 });
+
+test('file names say the school and test: "Assessment name_School code_Academic year.xlsx"', async () => {
+    const { parseUploadName } = require('../upload-name');
+    assert.deepEqual(parseUploadName('Sodhana 1_569542_2026-27.xlsx'), { assessment: 'Sodhana 1', school_code: '569542', academic_year: '2026-27' });
+    assert.deepEqual(parseUploadName('Unit_test_2_SCH001_2026-2027 (1).xls'), { assessment: 'Unit_test_2', school_code: 'SCH001', academic_year: '2026-27' });
+    assert.match(parseUploadName('answers.xlsx').error, /Assessment name_School code_Academic year/);
+    assert.match(parseUploadName('Sodhana 1_SCH001_2026-28.xlsx').error, /not an academic year/);
+
+    const key = (await uploadKey(tokens.admin, excel(keyRows), { name: 'Name Rule Test' })).json.answer_key;
+    const school = await call('POST', '/api/schools', { token: tokens.admin, body: {
+        school_id: 'SCH021', school_name: 'Hill Top School', principal_email: 'hm.hilltop@example.org', udise_code: '36120000021'
+    } });
+    assert.equal(school.status, 201, school.text);
+    const detect = (name, token = tokens.admin) => call('GET', `/api/upload/detect?file_name=${encodeURIComponent(name)}`, { token });
+
+    // Case, spaces and punctuation in the test name do not matter; the code may be the UDISE code
+    const found = (await detect('name-rule test_36120000021_2026-27.xlsx')).json;
+    assert.deepEqual(found.errors, []);
+    assert.equal(found.school.school_id, 'SCH021');
+    assert.equal(found.test.key_id, key.key_id);
+    assert.equal(found.academic_year, '2026-27');
+    assert.deepEqual(found.earlier, []);
+    const unknown = (await detect('Nothing like it_SCH999_2026-27.xlsx')).json;
+    assert.equal(unknown.errors.length, 2);
+    assert.match(unknown.errors.join(' '), /No school has the code "SCH999"/);
+    assert.match(unknown.errors.join(' '), /No test is called "Nothing like it"/);
+    assert.equal((await detect('x_SCH001_2026-27.xlsx', tokens.s1)).status, 403);
+
+    // Upload with nothing but the file: school, test and year come from its name
+    const t = await download(tokens.admin, `/api/answer-keys/${key.key_id}/template`);
+    const wb = xlsx.read(t.buffer);
+    xlsx.utils.sheet_add_aoa(wb.Sheets['Student Data'], [[1, 'Anitha K', '7-A', 'B', 'C', 'D']], { origin: 'A2' });
+    const filled = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    const up = await uploadFile(tokens.admin, filled, { name: 'Name Rule Test_SCH021_2026-27.xlsx', schoolId: null });
+    assert.equal(up.status, 200, up.text);
+    assert.equal(up.json.school_id, 'SCH021');
+    assert.equal(up.json.key_name, 'Name Rule Test');
+    assert.equal(up.json.academic_year, '2026-27');
+    const stored = (await call('GET', `/api/upload/${up.json.upload_id}`, { token: tokens.admin })).json.upload;
+    assert.equal(stored.key_id, key.key_id);
+    assert.equal(stored.academic_year, '2026-27');
+    // A second file for the same school and test is flagged before it is uploaded
+    assert.deepEqual((await detect('Name Rule Test_SCH021_2026-27.xlsx')).json.earlier.map(u => u.upload_id), [up.json.upload_id]);
+
+    // A name that does not say the school and test is refused, with the reasons
+    const bad = await uploadFile(tokens.admin, filled, { name: 'answers.xlsx', schoolId: null });
+    assert.equal(bad.status, 400);
+    assert.match(bad.json.error, /Could not tell the school and test from the file name "answers\.xlsx"/);
+    assert.match(bad.json.details.join(' '), /Assessment name_School code_Academic year/);
+});

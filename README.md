@@ -9,7 +9,7 @@ cards.
 
 ```
 Admin adds the answer key for a test
-Admin chooses school + test → downloads the answer sheet → fills it in → uploads → checked and marked → PENDING
+Admin downloads the answer sheet → fills it in → names it Test_School code_Year.xlsx → uploads → checked and marked → PENDING
                                                          │
 Admin previews the report card ── reject (with a note) → REJECTED
         │
@@ -122,7 +122,7 @@ share the copies in `templates/` (re-create them with `node backend/scripts/expo
 | Template | Who fills it in | Where to get it |
 |---|---|---|
 | **Answer key** (`templates/NSF answer key template.xlsx`) | NSF admin, once per test | **Answer keys** page → *Answer key template* |
-| **Answer sheet** for one test | NSF admin, once per school | **Upload** page → choose the test → *Download answer sheet* (or **Answer keys** page → *Answer sheet*) |
+| **Answer sheet** for one test | NSF admin, once per school | **Upload** page → *Blank answer sheet* → choose the test → *Download* (or **Answer keys** page → *Answer sheet*) |
 
 **Answer key**: one sheet per grade ("Grade 6", "Grade 7", "Grade 8"; the sheet name gives the grade), with one row per
 question: `Question ID` (e.g. M1), `Subject`, `Learning outcome` (what the question tests, e.g. "Division of decimal
@@ -142,7 +142,17 @@ A–E, or marks are not a positive number. A key that has marked uploads cannot 
 **Answer sheet** (one sheet per grade, or "Student Data" for a key without grades): `ROLL NO`, `NAME`, `CLASS`, then one
 column per question code in row 1; students start on row 2. The learning outcomes are only in the answer key (an older
 sheet with a "Skill" row 2 is still read). Pick the option each student chose from a dropdown (A–D, or A–E if the key uses E) and leave a cell empty if
-the question was not answered. On upload the server marks it: each student gets `<Subject> %` per subject, `% Score`
+the question was not answered.
+
+**File name**: name each filled answer sheet `<Assessment name>_<School code>_<Academic year>.xlsx`, for example
+`Sodhana 1_SCH001_2026-27.xlsx`. The upload reads the school and the test from the name, so nothing is chosen by hand:
+the assessment name must match the test's name on the Answer keys page (case, spaces and punctuation are ignored, so
+`Sodhana1` works too), the school code is the school's ID or its UDISE code, and the year is written like `2026-27`.
+Several files can be dropped at once; each shows the school, test and year it was matched to before it is uploaded, a
+file whose name does not match is stopped with the reason, and a file for a school and test that already has an upload
+is flagged (`backend/upload-name.js`).
+
+On upload the server marks it: each student gets `<Subject> %` per subject, `% Score`
 overall, and 100 (right) or 0 (wrong) per question, so the report's average for a question is the % of students who got it
 right. The chosen options are stored too. An answer sheet is also refused if a question column is missing or a cell holds
 something other than an option letter. A student with no answers at all was absent: accepted with a warning, and left out

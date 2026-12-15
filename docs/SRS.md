@@ -25,7 +25,7 @@ The system is designed to streamline the assessment reporting process for the No
 - Each test has an answer key of 60 questions: 20 each for Math, Science and English (a key with a different shape is saved with a warning).
 - Admins keep a list of schools with their details: School ID, school name, UDISE code, contact name, contact number, email ID (where the report card is sent) and district. They can add and edit schools one by one, or download the list as Excel, edit it and import it again (all rows checked first; nothing saved if any row is wrong).
 - A UDISE code must be 11 digits and can belong to one school only; a contact number must have 10–13 digits.
-- The admin selects the school and the test from dropdown menus, and uploads that school's answer sheet.
+- The admin uploads each school's answer sheet, named `<Assessment name>_<School code>_<Academic year>.xlsx` (e.g. `Sodhana 1_SCH001_2026-27.xlsx`). The system reads the school (by School ID or UDISE code), the test (by its answer key's name, ignoring case, spaces and punctuation) and the academic year from the file name; nothing is selected by hand. Several files can be uploaded at once. Before uploading, the system shows what each file name was matched to, stops files whose name does not match a school and a test (with the reason), and flags a school and test that already have an upload. The academic year is stored with the upload.
 - A student whose answer sheet is completely blank is recorded as absent, not as 0.
 - The system shall support drag-and-drop file uploads for Excel format (.xlsx, .xls).
 - The system shall validate file format and size (Max 10MB).

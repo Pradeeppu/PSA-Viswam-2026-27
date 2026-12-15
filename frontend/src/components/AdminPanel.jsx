@@ -498,7 +498,7 @@ function AdminPanel() {
                                             <div className="cell-sub nowrap">#{upload.upload_id} · {formatDate(upload.uploaded_at)}</div>
                                         </td>
                                         <td>
-                                            <div className={upload.key_name ? 'cell-title' : 'cell-title muted'}>{upload.key_name || 'Scores file'}</div>
+                                            <div className={upload.key_name ? 'cell-title' : 'cell-title muted'}>{upload.key_name || 'Scores file'}{upload.academic_year && <span className="muted"> · {upload.academic_year}</span>}</div>
                                             <div className="cell-sub truncate" title={upload.file_name}>{upload.file_name}</div>
                                         </td>
                                         <td className="num">{upload.total_students}</td>
@@ -529,7 +529,7 @@ function AdminPanel() {
                                 <p className="eyebrow">Upload #{selectedUpload.upload_id}</p>
                                 <h2 id="drawer-title">{selectedUpload.school_name}</h2>
                                 <div className="small muted">
-                                    {selectedUpload.key_name || 'Scores file (no answer key)'} · {selectedUpload.file_name}
+                                    {selectedUpload.key_name || 'Scores file (no answer key)'}{selectedUpload.academic_year ? ` · ${selectedUpload.academic_year}` : ''} · {selectedUpload.file_name}
                                 </div>
                             </div>
                             <button ref={closeButtonRef} className={`btn btn-secondary ${small}`} onClick={closeDetails}>

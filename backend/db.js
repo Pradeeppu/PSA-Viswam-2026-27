@@ -36,6 +36,8 @@ async function migrate(conn) {
     await add('email_attempted_at', 'DATETIME');
     // Answer key the upload was marked with (NULL for files that already hold scores)
     await add('key_id', 'INTEGER REFERENCES answer_keys(key_id)');
+    // Academic year from the file name, e.g. "2026-27" (NULL for older uploads)
+    await add('academic_year', 'TEXT');
     // When the report reached the principal (the email was sent)
     if (!columns.includes('delivered_at')) {
         await add('delivered_at', 'DATETIME');
@@ -301,9 +303,9 @@ const db = {
     async createUploadWithStudents(upload, students) {
         return transaction(async (tx) => {
             const result = await tx.run(
-                `INSERT INTO uploads (school_id, file_name, file_path, uploaded_by, total_students, status, key_id)
-                 VALUES (?, ?, ?, ?, ?, 'PENDING', ?)`,
-                [upload.school_id, upload.file_name, upload.file_path, upload.uploaded_by, students.length, upload.key_id || null]
+                `INSERT INTO uploads (school_id, file_name, file_path, uploaded_by, total_students, status, key_id, academic_year)
+                 VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?)`,
+                [upload.school_id, upload.file_name, upload.file_path, upload.uploaded_by, students.length, upload.key_id || null, upload.academic_year || null]
             );
             const uploadId = result.lastID;
             const stmt = await tx.prepare(

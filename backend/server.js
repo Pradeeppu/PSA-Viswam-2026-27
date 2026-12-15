@@ -21,6 +21,7 @@ const mailer = require('./mailer');
 const { buildReport, trendSummary } = require('./report-stats');
 const { checkSchool, parseSchoolSheet, schoolsWorkbook } = require('./schools');
 const { dataChecks } = require('./data-checks');
+const uploadName = require('./upload-name');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -623,16 +624,78 @@ app.get('/api/delivery-status', auth.requireRole('admin'), handle(async (req, re
     res.json({ success: true, key_id: keyId, counts, total: rows.length, schools: rows });
 }));
 
-// Upload a school's answer sheet (NSF staff do this; schools no longer upload)
+// The file name as the browser sent it (busboy reads it as Latin-1; names may be UTF-8)
+function originalName(file) {
+    const name = path.basename(String(file.originalname || ''));
+    if (!/[\u0080-ÿ]/.test(name) || /[^\u0000-ÿ]/.test(name)) return name;
+    const utf8 = Buffer.from(name, 'latin1').toString('utf8');
+    return utf8.includes('�') ? name : utf8;
+}
+
+// What an answer-sheet file name says: "<Assessment name>_<School code>_<Academic year>.xlsx".
+// Finds the school (by ID or UDISE code) and the test (by its answer key's name), and the
+// uploads already made for that school and test. errors is empty when both were found.
+async function detectUpload(fileName) {
+    const parsed = uploadName.parseUploadName(fileName);
+    const result = { file_name: fileName, assessment: null, school_code: null, academic_year: null, school: null, test: null, earlier: [], errors: [] };
+    if (parsed.error) return { ...result, errors: [parsed.error] };
+    Object.assign(result, parsed);
+
+    const [schools, keys] = await Promise.all([db.getSchoolsFull(), db.listAnswerKeys()]);
+    const school = uploadName.findSchool(schools, parsed.school_code);
+    if (school) {
+        result.school = { school_id: school.school_id, school_name: school.school_name, principal_email: school.principal_email };
+    } else {
+        result.errors.push(`No school has the code "${parsed.school_code}". Check the code in the file name, or add the school on the Schools page.`);
+    }
+    const tests = uploadName.findTests(keys, parsed.assessment);
+    if (tests.length === 1) {
+        const k = tests[0];
+        result.test = { key_id: k.key_id, name: k.name, grades: keyGrades(k.questions), question_count: k.questions.length };
+    } else if (tests.length > 1) {
+        result.errors.push(`${tests.length} tests are called "${parsed.assessment}". Give them different names on the Answer keys page.`);
+    } else {
+        result.errors.push(`No test is called "${parsed.assessment}". The name must match an answer key's name on the Answer keys page.`);
+    }
+    if (result.school && result.test) {
+        result.earlier = (await db.getAllUploads(result.school.school_id))
+            .filter(u => u.key_id === result.test.key_id && u.status !== 'REJECTED'
+                && (!u.academic_year || u.academic_year === parsed.academic_year))
+            .map(u => ({ upload_id: u.upload_id, status: u.status, academic_year: u.academic_year }));
+    }
+    return result;
+}
+
+// What would happen if a file with this name were uploaded (the upload screen shows it first)
+app.get('/api/upload/detect', auth.requireRole('admin'), handle(async (req, res) => {
+    const fileName = path.basename(String(req.query.file_name || '')).slice(0, 255);
+    if (!fileName) throw new HttpError(400, 'file_name is required');
+    res.json({ success: true, format: uploadName.FORMAT, ...(await detectUpload(fileName)) });
+}));
+
+// Upload a school's answer sheet (NSF staff do this; schools no longer upload).
+// The school and test come from the file name ("Sodhana 1_SCH001_2026-27.xlsx"); API callers
+// may instead send school_id (and key_id).
 app.post('/api/upload', auth.requireRole('admin'), upload.single('file'), handle(async (req, res) => {
     const filePath = req.file && req.file.path;
     let succeeded = false;
 
     try {
         if (!req.file) throw new HttpError(400, 'No file uploaded');
+        const fileName = originalName(req.file);
 
-        const schoolId = req.body.school_id;
-        if (!schoolId) throw new HttpError(400, 'Please choose the school');
+        let schoolId = req.body.school_id;
+        let keyIdText = req.body.key_id;
+        const named = uploadName.parseUploadName(fileName);
+        const academicYear = named.error ? null : named.academic_year;
+        if (!schoolId) {
+            const found = await detectUpload(fileName);
+            if (found.errors.length) {
+                throw new HttpError(400, `Could not tell the school and test from the file name "${fileName}".`, found.errors);
+            }
+            schoolId = found.school.school_id;
+            keyIdText = String(found.test.key_id);
+        }
 
         const school = await db.getSchool(schoolId);
         if (!school) throw new HttpError(404, 'School not found');
@@ -642,8 +705,8 @@ app.post('/api/upload', auth.requireRole('admin'), upload.single('file'), handle
         // With a test chosen, the file holds the options students picked and is marked with
         // that test's answer key; without one it must already hold scores.
         let key = null;
-        if (req.body.key_id) {
-            const keyId = parseId(req.body.key_id);
+        if (keyIdText) {
+            const keyId = parseId(keyIdText);
             key = keyId && await db.getAnswerKey(keyId);
             if (!key) throw new HttpError(404, 'That test no longer exists. Please refresh the page and choose again.');
         }
@@ -655,14 +718,14 @@ app.post('/api/upload', auth.requireRole('admin'), upload.single('file'), handle
             throw new HttpError(400, 'The file was not uploaded because it has problems. Please fix them and upload again.', errors);
         }
 
-        const fileName = path.basename(req.file.originalname);
         // Upload and all its students are saved together or not at all
         const uploadId = await db.createUploadWithStudents({
             school_id: schoolId,
             file_name: fileName,
             file_path: filePath,
             uploaded_by: req.user.username,
-            key_id: key ? key.key_id : null
+            key_id: key ? key.key_id : null,
+            academic_year: academicYear
         }, students);
 
         succeeded = true;
@@ -670,6 +733,10 @@ app.post('/api/upload', auth.requireRole('admin'), upload.single('file'), handle
             success: true,
             message: `Uploaded ${students.length} students for ${school.school_name}`,
             upload_id: uploadId,
+            school_id: school.school_id,
+            school_name: school.school_name,
+            key_name: key ? key.name : null,
+            academic_year: academicYear,
             total_students: students.length,
             status: 'PENDING',
             warnings,

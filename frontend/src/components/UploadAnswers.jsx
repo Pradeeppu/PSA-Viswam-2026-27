@@ -2,99 +2,85 @@ import { useState, useEffect, useRef } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import api, { downloadTemplate, errorMessage } from '../lib/api';
 import Alert from './Alert';
-import DataChecks from './DataChecks';
-import { DownloadIcon, InboxIcon, SheetIcon, UploadIcon } from './Icons';
+import { DownloadIcon, SheetIcon, TrashIcon, UploadIcon } from './Icons';
 
 const isExcelName = (name) => /\.(xlsx|xls)$/i.test(name || '');
 
 const STATUS_LABELS = {
-    PENDING: 'Waiting for approval',
-    APPROVED: 'Approved, not emailed',
-    REJECTED: 'Rejected',
-    COMPLETED: 'Delivered'
+    PENDING: 'waiting for approval',
+    APPROVED: 'approved, not emailed',
+    COMPLETED: 'delivered'
 };
 
-const STATUS_BADGES = {
-    PENDING: 'badge-pending',
-    APPROVED: 'badge-approved',
-    REJECTED: 'badge-rejected',
-    COMPLETED: 'badge-completed'
-};
+// The academic year (April to March) of today, e.g. Dec 2026 → "2026-27"
+function currentAcademicYear(date = new Date()) {
+    const start = date.getMonth() >= 3 ? date.getFullYear() : date.getFullYear() - 1;
+    return `${start}-${String((start + 1) % 100).padStart(2, '0')}`;
+}
 
-const formatDate = (value) => (value ? new Date(value).toLocaleString('en-IN', {
-    day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit'
-}) : '');
+const gradesText = (t) => (t.grades && t.grades.length > 1 ? ` (grades ${t.grades.join(', ')})`
+    : t.grades && t.grades.length ? ` (grade ${t.grades[0]})` : (t.class_name ? ` (class ${t.class_name})` : ''));
 
-// NSF staff upload each school's answer sheet here (schools do not upload)
+let nextId = 1;
+
+// NSF staff upload the schools' answer sheets here (schools do not upload). The file name says
+// which school and test each one is for: "<Assessment name>_<School code>_<Academic year>.xlsx".
 function UploadAnswers() {
     const [params] = useSearchParams();
-    const [schools, setSchools] = useState([]);
     const [tests, setTests] = useState(null); // null while loading
     // The Delivery status page links here with ?school=...&key=...
-    const [selectedSchool, setSelectedSchool] = useState(params.get('school') || '');
-    const [selectedTest, setSelectedTest] = useState(params.get('key') || '');
-    const [file, setFile] = useState(null);
+    const [sheetTest, setSheetTest] = useState(params.get('key') || '');
+    const forSchool = params.get('school') || '';
+    const [items, setItems] = useState([]);
     const [uploading, setUploading] = useState(false);
-    const [progress, setProgress] = useState(0);
     const [downloading, setDownloading] = useState(false);
     const [dragOver, setDragOver] = useState(false);
     const [message, setMessage] = useState(null);
-    const [checks, setChecks] = useState([]);
-    const [schoolUploads, setSchoolUploads] = useState([]);
     const fileInput = useRef(null);
+    const year = currentAcademicYear();
 
     useEffect(() => {
-        api.get('/schools')
-            .then(({ data }) => setSchools(data.schools || []))
-            .catch(() => setMessage({ type: 'error', text: 'Could not load the list of schools.' }));
         api.get('/answer-keys')
             .then(({ data }) => {
                 const keys = data.answer_keys || [];
                 setTests(keys);
-                if (keys.length === 1 && !params.get('key')) setSelectedTest(String(keys[0].key_id));
+                if (keys.length === 1 && !params.get('key')) setSheetTest(String(keys[0].key_id));
             })
             .catch(() => setTests([]));
     }, []);
 
-    useEffect(() => {
-        if (selectedSchool) fetchSchoolUploads(selectedSchool);
-        else setSchoolUploads([]);
-    }, [selectedSchool]);
+    const test = tests?.find(t => String(t.key_id) === sheetTest);
+    const exampleName = `${test ? test.name : 'Sodhana 1'}_${forSchool || 'SCH001'}_${year}.xlsx`;
 
-    const fetchSchoolUploads = async (schoolId) => {
-        try {
-            const { data } = await api.get('/uploads');
-            setSchoolUploads(data.uploads.filter(u => u.school_id === schoolId));
-        } catch (error) {
-            console.error('Error fetching uploads:', error);
-        }
-    };
+    const update = (id, changes) => setItems(list => list.map(it => (it.id === id ? { ...it, ...changes } : it)));
 
-    const test = tests?.find(t => String(t.key_id) === selectedTest);
-    const school = schools.find(s => s.school_id === selectedSchool);
-
-    const chooseFile = (selectedFile) => {
-        if (!selectedFile) return;
-        if (isExcelName(selectedFile.name)) {
-            setFile(selectedFile);
-            setMessage(null);
-        } else {
-            setFile(null);
-            setMessage({ type: 'error', text: 'Please choose an Excel file (.xlsx or .xls).' });
+    // Each file is checked as soon as it is chosen, so problems show before anything is uploaded
+    const addFiles = (fileList) => {
+        const files = Array.from(fileList || []);
+        if (!files.length) return;
+        setMessage(null);
+        const added = files.map(file => ({ id: nextId++, file, state: isExcelName(file.name) ? 'checking' : 'blocked', info: null, errors: isExcelName(file.name) ? [] : ['This is not an Excel file (.xlsx or .xls).'] }));
+        setItems(list => [...list.filter(it => it.state !== 'done'), ...added]);
+        for (const it of added.filter(a => a.state === 'checking')) {
+            api.get('/upload/detect', { params: { file_name: it.file.name } })
+                .then(({ data }) => update(it.id, { info: data, errors: data.errors, state: data.errors.length ? 'blocked' : 'ready' }))
+                .catch((error) => update(it.id, { state: 'blocked', errors: [errorMessage(error, 'Could not check this file name.').text] }));
         }
     };
 
     const handleDrop = (e) => {
         e.preventDefault();
         setDragOver(false);
-        chooseFile(e.dataTransfer.files[0]);
+        addFiles(e.dataTransfer.files);
     };
 
     const handleTemplate = async () => {
         if (!test) return;
         setDownloading(true);
         try {
-            await downloadTemplate(`/answer-keys/${test.key_id}/template`, `${test.name} - answer sheet.xlsx`);
+            // Opened from Delivery status for one school, the blank sheet already has the right name
+            const name = forSchool ? `${test.name}_${forSchool}_${year}.xlsx` : `${test.name} - answer sheet.xlsx`;
+            await downloadTemplate(`/answer-keys/${test.key_id}/template`, name);
         } catch (error) {
             setMessage({ type: 'error', ...errorMessage(error, 'Could not download the answer sheet.') });
         } finally {
@@ -102,45 +88,43 @@ function UploadAnswers() {
         }
     };
 
+    const ready = items.filter(it => it.state === 'ready');
+
+    // One file at a time, so each gets its own result
     const handleUpload = async () => {
-        if (!school) return setMessage({ type: 'error', text: 'Please choose the school first.' });
-        if (!test) return setMessage({ type: 'error', text: 'Please choose the test first.' });
-        if (!file) return setMessage({ type: 'error', text: 'Please choose the file to upload.' });
-
+        if (!ready.length) return;
         setUploading(true);
-        setProgress(0);
         setMessage(null);
-        setChecks([]);
-
-        const formData = new FormData();
-        formData.append('file', file);
-        formData.append('key_id', String(test.key_id));
-        formData.append('school_id', school.school_id);
-
-        try {
-            const { data } = await api.post('/upload', formData, {
-                onUploadProgress: (e) => e.total && setProgress(Math.round((e.loaded / e.total) * 100))
-            });
-            const warnings = data.warnings || [];
-            setMessage({
-                type: warnings.length ? 'warning' : 'success',
-                text: <>
-                    Uploaded {data.total_students} students for {school.school_name} ({test.name}).{' '}
-                    Preview and approve it on <Link to="/admin">Review uploads</Link> to email the report card to the principal.
-                    {warnings.length ? ' Please check:' : ''}
-                </>,
-                details: warnings
-            });
-            setChecks(data.data_checks || []);
-            setFile(null);
-            if (fileInput.current) fileInput.current.value = '';
-            fetchSchoolUploads(school.school_id);
-        } catch (error) {
-            setMessage({ type: 'error', ...errorMessage(error, 'Upload failed. Please try again.') });
-        } finally {
-            setUploading(false);
+        let done = 0;
+        for (const it of ready) {
+            update(it.id, { state: 'uploading', progress: 0 });
+            const formData = new FormData();
+            formData.append('file', it.file);
+            try {
+                const { data } = await api.post('/upload', formData, {
+                    onUploadProgress: (e) => e.total && update(it.id, { progress: Math.round((e.loaded / e.total) * 100) })
+                });
+                update(it.id, { state: 'done', result: data });
+                done++;
+            } catch (error) {
+                const msg = errorMessage(error, 'Upload failed. Please try again.');
+                update(it.id, { state: 'failed', errors: [msg.text, ...(msg.details || [])] });
+            }
         }
+        setUploading(false);
+        if (done) {
+            setMessage({
+                type: done === ready.length ? 'success' : 'warning',
+                text: <>
+                    Uploaded {done} of {ready.length} file{ready.length === 1 ? '' : 's'}.{' '}
+                    Preview and approve {done === 1 ? 'it' : 'them'} on <Link to="/admin">Review uploads</Link> to email the report cards to the principals.
+                </>
+            });
+        }
+        if (fileInput.current) fileInput.current.value = '';
     };
+
+    const remove = (id) => setItems(list => list.filter(it => it.id !== id));
 
     return (
         <div className="container">
@@ -148,20 +132,19 @@ function UploadAnswers() {
                 <div>
                     <p className="eyebrow">NSF admin</p>
                     <h1>Upload student answers</h1>
-                    <p>Choose the school and the test, enter each student's chosen options in the answer sheet (for a test of several grades, on the sheet of their grade), and upload it. The answers are marked against the test's answer key.</p>
+                    <p>Drop the filled answer sheets here, one or many at a time. Each file's name says which school and test it is for, so there is nothing to choose. The answers are marked against the test's answer key.</p>
                 </div>
             </div>
 
             <div className="card">
                 <ol className="steps mb-2">
-                    <li><strong>Choose school and test</strong>and download the answer sheet</li>
-                    <li><strong>Fill it in</strong>one row per student, A/B/C/D per question</li>
-                    <li><strong>Upload it</strong>problems are listed row by row</li>
+                    <li><strong>Download the answer sheet</strong>one per test, below</li>
+                    <li><strong>Fill it in and name it</strong>Assessment name_School code_Year.xlsx</li>
+                    <li><strong>Upload it</strong>the school and test are read from the name</li>
                     <li><strong>Approve it</strong>the principal gets the report card by email</li>
                 </ol>
 
                 <Alert message={message} />
-                <DataChecks checks={checks} compact />
 
                 {tests && tests.length === 0 ? (
                     <div className="alert alert-info">
@@ -169,50 +152,34 @@ function UploadAnswers() {
                     </div>
                 ) : (
                     <>
-                        <div className="grid-2">
-                            <div className="form-group">
-                                <label htmlFor="school-select">School</label>
-                                <select id="school-select" value={selectedSchool} onChange={(e) => setSelectedSchool(e.target.value)} disabled={uploading}>
-                                    <option value="">Choose a school</option>
-                                    {schools.map(s => (
-                                        <option key={s.school_id} value={s.school_id}>
-                                            {s.school_name} ({s.school_id})
-                                        </option>
-                                    ))}
-                                </select>
+                        <div className="file-name-rule">
+                            <div>
+                                <div className="file-name-label">Name each file</div>
+                                <code className="file-name-format">Assessment name_School code_Academic year.xlsx</code>
                                 <div className="hint">
-                                    {school
-                                        ? <>Report card goes to {school.principal_email}</>
-                                        : <>Not in the list? Add it on <Link to="/status">Delivery status</Link>.</>}
+                                    For example <code>{exampleName}</code>. The assessment name is the test's name on the Answer keys page;
+                                    the school code is the school's ID or UDISE code.
                                 </div>
                             </div>
-                            <div className="form-group">
-                                <label htmlFor="test-select">Test</label>
-                                <select id="test-select" value={selectedTest} onChange={(e) => setSelectedTest(e.target.value)} disabled={uploading || !tests}>
-                                    <option value="">{tests ? 'Choose the test' : 'Loading tests…'}</option>
-                                    {(tests || []).map(t => (
-                                        <option key={t.key_id} value={t.key_id}>
-                                            {t.name}{t.grades && t.grades.length > 1 ? ` (grades ${t.grades.join(', ')})` : (t.grades && t.grades.length ? ` (grade ${t.grades[0]})` : (t.class_name ? ` (class ${t.class_name})` : ''))}
-                                        </option>
-                                    ))}
-                                </select>
-                                {test && (
-                                    <div className="hint">
-                                        {test.question_count} questions · {test.subjects.join(', ')}
-                                    </div>
-                                )}
-                            </div>
-                            <div className="form-group" style={{ alignSelf: 'start' }}>
-                                <label>Answer sheet</label>
-                                <button className="btn btn-secondary" onClick={handleTemplate} disabled={!test || downloading}>
-                                    {downloading ? <span className="spinner"></span> : <DownloadIcon className="btn-icon" />}
-                                    Download answer sheet
-                                </button>
+                            <div className="file-name-sheet">
+                                <label htmlFor="test-select">Blank answer sheet</label>
+                                <div className="inline-controls">
+                                    <select id="test-select" value={sheetTest} onChange={(e) => setSheetTest(e.target.value)} disabled={!tests}>
+                                        <option value="">{tests ? 'Choose the test' : 'Loading tests…'}</option>
+                                        {(tests || []).map(t => (
+                                            <option key={t.key_id} value={t.key_id}>{t.name}{gradesText(t)}</option>
+                                        ))}
+                                    </select>
+                                    <button className="btn btn-secondary" onClick={handleTemplate} disabled={!test || downloading}>
+                                        {downloading ? <span className="spinner"></span> : <DownloadIcon className="btn-icon" />}
+                                        Download
+                                    </button>
+                                </div>
                             </div>
                         </div>
 
                         <div
-                            className={`upload-area ${dragOver ? 'drag-over' : ''} ${file ? 'has-file' : ''}`}
+                            className={`upload-area ${dragOver ? 'drag-over' : ''}`}
                             onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
                             onDragLeave={(e) => { e.preventDefault(); setDragOver(false); }}
                             onDrop={handleDrop}
@@ -221,96 +188,122 @@ function UploadAnswers() {
                             tabIndex={0}
                             onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && fileInput.current?.click()}
                         >
-                            {file ? (
-                                <>
-                                    <span className="file-chip"><SheetIcon className="btn-icon" /> {file.name}</span>
-                                    <p className="small mt-1">{(file.size / 1024).toFixed(1)} KB · click to choose a different file</p>
-                                </>
-                            ) : (
-                                <>
-                                    <UploadIcon className="upload-icon" />
-                                    <h3>Drop the filled answer sheet here, or click to choose it</h3>
-                                    <p className="small">.xlsx or .xls, up to 10 MB</p>
-                                </>
-                            )}
+                            <UploadIcon className="upload-icon" />
+                            <h3>Drop the filled answer sheets here, or click to choose them</h3>
+                            <p className="small">.xlsx or .xls, up to 10 MB each</p>
                             <input
                                 ref={fileInput}
                                 type="file"
                                 accept=".xlsx,.xls"
-                                onChange={(e) => chooseFile(e.target.files[0])}
+                                multiple
+                                onChange={(e) => addFiles(e.target.files)}
                                 style={{ display: 'none' }}
                                 disabled={uploading}
                             />
                         </div>
 
-                        {uploading && (
-                            <div className="progress" role="progressbar" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
-                                <div className="progress-bar" style={{ width: `${Math.max(progress, 8)}%` }} />
+                        {items.length > 0 && (
+                            <div className="table-container mt-1">
+                                <table className="upload-files">
+                                    <thead>
+                                        <tr>
+                                            <th>File</th>
+                                            <th>School</th>
+                                            <th>Test</th>
+                                            <th>Year</th>
+                                            <th>Result</th>
+                                            <th aria-label="Remove"></th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {items.map(it => <FileRow key={it.id} item={it} onRemove={remove} busy={uploading} />)}
+                                    </tbody>
+                                </table>
                             </div>
                         )}
 
                         <button
                             className="btn btn-primary mt-1"
                             onClick={handleUpload}
-                            disabled={uploading || !file || !school || !test}
+                            disabled={uploading || !ready.length}
                         >
                             {uploading
-                                ? <><span className="spinner"></span> {progress < 100 ? `Uploading… ${progress}%` : 'Marking the answers…'}</>
-                                : <><UploadIcon className="btn-icon" /> Upload answers</>}
+                                ? <><span className="spinner"></span> Uploading and marking…</>
+                                : <><UploadIcon className="btn-icon" /> {ready.length > 1 ? `Upload ${ready.length} files` : 'Upload answers'}</>}
                         </button>
                     </>
                 )}
             </div>
-
-            {school && (
-                <div className="card">
-                    <div className="card-header">
-                        <h2 className="card-title">Earlier uploads for {school.school_name}</h2>
-                    </div>
-
-                    {schoolUploads.length === 0 ? (
-                        <div className="empty-state">
-                            <InboxIcon />
-                            <div>Nothing uploaded for this school yet.</div>
-                        </div>
-                    ) : (
-                        <div className="table-container">
-                            <table className="rows-animate">
-                                <thead>
-                                    <tr>
-                                        <th>No.</th>
-                                        <th>Test</th>
-                                        <th>File</th>
-                                        <th className="num">Students</th>
-                                        <th>Status</th>
-                                        <th>Uploaded</th>
-                                        <th>Delivered</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {schoolUploads.map((upload, i) => (
-                                        <tr key={upload.upload_id} style={{ '--i': i }}>
-                                            <td>{upload.upload_id}</td>
-                                            <td>{upload.key_name || <span className="muted">Scores file</span>}</td>
-                                            <td><span className="truncate" title={upload.file_name}>{upload.file_name}</span></td>
-                                            <td className="num">{upload.total_students}</td>
-                                            <td>
-                                                <span className={`badge ${STATUS_BADGES[upload.status] || 'badge-muted'}`}>
-                                                    {STATUS_LABELS[upload.status] || upload.status}
-                                                </span>
-                                                {upload.status === 'REJECTED' && upload.notes && <div className="cell-sub">{upload.notes}</div>}
-                                            </td>
-                                            <td className="small nowrap">{formatDate(upload.uploaded_at)}</td>
-                                            <td className="small nowrap">{formatDate(upload.delivered_at) || <span className="muted">—</span>}</td>
-                                        </tr>
-                                    ))}
-                                </tbody>
-                            </table>
-                        </div>
-                    )}
-                </div>
-            )}
         </div>
+    );
+}
+
+// One chosen file: what its name says, and what happened to it
+function FileRow({ item, onRemove, busy }) {
+    const { file, state, info, errors = [], result, progress } = item;
+    const school = info?.school;
+    const test = info?.test;
+    const earlier = info?.earlier || [];
+    const warnings = result?.warnings || [];
+    const checks = (result?.data_checks || []).filter(c => c.level === 'warning');
+
+    return (
+        <tr className={`upload-file state-${state}`}>
+            <td>
+                <span className="file-chip"><SheetIcon className="btn-icon" /> <span className="truncate" title={file.name}>{file.name}</span></span>
+            </td>
+            <td>
+                {school
+                    ? <>{school.school_name}<div className="cell-sub">{school.school_id} · report goes to {school.principal_email}</div></>
+                    : <span className="muted">{info?.school_code || '—'}</span>}
+            </td>
+            <td>
+                {test
+                    ? <>{test.name}<div className="cell-sub">{test.question_count} questions{gradesText(test)}</div></>
+                    : <span className="muted">{info?.assessment || '—'}</span>}
+            </td>
+            <td className="nowrap">{info?.academic_year || <span className="muted">—</span>}</td>
+            <td className="upload-result">
+                {state === 'checking' && <span className="muted"><span className="spinner"></span> Checking…</span>}
+                {state === 'ready' && (
+                    <>
+                        <span className="cell-sub tone-ok">Ready to upload</span>
+                        {earlier.length > 0 && (
+                            <div className="cell-sub tone-warn">
+                                Already uploaded for this school and test: {earlier.map(u => `#${u.upload_id} (${STATUS_LABELS[u.status] || u.status.toLowerCase()})`).join(', ')}
+                            </div>
+                        )}
+                    </>
+                )}
+                {state === 'uploading' && <span className="muted"><span className="spinner"></span> {progress < 100 ? `Uploading… ${progress || 0}%` : 'Marking…'}</span>}
+                {state === 'done' && (
+                    <>
+                        <span className="cell-sub tone-ok">Uploaded {result.total_students} students (#{result.upload_id})</span>
+                        {(warnings.length > 0 || checks.length > 0) && (
+                            <details className="cell-sub tone-warn">
+                                <summary>{[warnings.length && `${warnings.length} to check`, checks.length && `${checks.length} data warning${checks.length === 1 ? '' : 's'}`].filter(Boolean).join(', ')}</summary>
+                                <ul>
+                                    {warnings.map((w, i) => <li key={`w${i}`}>{w}</li>)}
+                                    {checks.map(c => <li key={c.code}>{c.title}</li>)}
+                                </ul>
+                            </details>
+                        )}
+                    </>
+                )}
+                {(state === 'blocked' || state === 'failed') && (
+                    <ul className="upload-errors">
+                        {errors.map((e, i) => <li key={i}>{e}</li>)}
+                    </ul>
+                )}
+            </td>
+            <td>
+                {state !== 'uploading' && state !== 'done' && (
+                    <button className="btn btn-outline-danger btn-sm btn-square" onClick={() => onRemove(item.id)} disabled={busy} aria-label={`Remove ${file.name}`} title="Remove from the list">
+                        <TrashIcon className="btn-icon" />
+                    </button>
+                )}
+            </td>
+        </tr>
     );
 }
 
