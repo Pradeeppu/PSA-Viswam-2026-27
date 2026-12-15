@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
-import api, { downloadReport, downloadGuide, errorMessage } from '../lib/api';
+import api, { downloadReport, errorMessage } from '../lib/api';
+import ReportFiles from './ReportFiles';
 import Alert from './Alert';
 import DataChecks from './DataChecks';
 import { InboxIcon, DownloadIcon, TrashIcon, RetryIcon, ChevronIcon, EyeIcon } from './Icons';
@@ -231,13 +232,6 @@ function AdminPanel() {
         }
     };
 
-    const handleGuide = async (uploadId) => {
-        try {
-            await downloadGuide(uploadId);
-        } catch (error) {
-            setMessage({ type: 'error', text: `Could not download the guide for upload #${uploadId}. Preview or approve the report card first.` });
-        }
-    };
 
     const getStatusBadge = (status) => {
         const badges = {
@@ -355,14 +349,17 @@ function AdminPanel() {
                 </button>
             )}
             {['APPROVED', 'COMPLETED'].includes(upload.status) && (
-                <button className={`btn btn-secondary ${small}`} onClick={() => handleDownload(upload.upload_id)} title="Download the report PDF">
-                    <DownloadIcon className="btn-icon" /> PDF
+                <button className={`btn btn-secondary ${small}`} onClick={() => handleDownload(upload.upload_id)} title="Download the report card (with several grades: every grade in one PDF)">
+                    <DownloadIcon className="btn-icon" /> Report card
                 </button>
             )}
-            {inPanel && (
-                <button className={`btn btn-secondary ${small}`} onClick={() => handleGuide(upload.upload_id)} title='Download the guide "How to read your report card" that is emailed with the report'>
-                    <DownloadIcon className="btn-icon" /> How-to-read guide
-                </button>
+            {inPanel && upload.status !== 'REJECTED' && (
+                <ReportFiles
+                    uploadId={upload.upload_id}
+                    label="All PDFs"
+                    className={`btn btn-secondary ${small}`}
+                    onError={(text) => setMessage({ type: 'error', text: `Upload #${upload.upload_id}: ${text}` })}
+                />
             )}
             {!inPanel && (
                 <button className={`btn btn-secondary ${small}`} onClick={() => viewUploadDetails(upload.upload_id)}>

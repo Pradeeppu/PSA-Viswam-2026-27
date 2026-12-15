@@ -1,7 +1,8 @@
 import { useState, useEffect } from 'react';
-import api, { downloadReport } from '../lib/api';
+import api from '../lib/api';
+import ReportFiles from './ReportFiles';
 import Alert from './Alert';
-import { DownloadIcon, InboxIcon } from './Icons';
+import { InboxIcon } from './Icons';
 
 const formatDate = (value) => (value ? new Date(value).toLocaleDateString('en-IN', {
     day: 'numeric', month: 'short', year: 'numeric'
@@ -21,13 +22,6 @@ function SchoolReports({ user }) {
             });
     }, []);
 
-    const download = async (id) => {
-        try {
-            await downloadReport(id);
-        } catch {
-            setMessage({ type: 'error', text: 'Could not download the report. Please try again.' });
-        }
-    };
 
     return (
         <div className="container">
@@ -35,7 +29,7 @@ function SchoolReports({ user }) {
                 <div>
                     <p className="eyebrow">{user?.school_name || user?.school_id}</p>
                     <h1>School report cards</h1>
-                    <p>NSF marks your students' answers and sends the report card to the principal by email. You can also download it here.</p>
+                    <p>NSF marks your students' answers and sends the report card to the principal by email. You can also download it here, with its guide and a detailed report for the subject teachers. When a test covers several grades, there is a school summary, a report card for each grade, and a pack for each subject teacher with their subject's page for every grade.</p>
                 </div>
             </div>
 
@@ -71,9 +65,12 @@ function SchoolReports({ user }) {
                                         <td className="nowrap">{formatDate(r.reviewed_at)}</td>
                                         <td className="nowrap">{r.delivered_at ? formatDate(r.delivered_at) : <span className="muted">Not yet</span>}</td>
                                         <td className="col-actions">
-                                            <button className="btn btn-secondary btn-sm" onClick={() => download(r.upload_id)}>
-                                                <DownloadIcon className="btn-icon" /> Download PDF
-                                            </button>
+                                            <ReportFiles
+                                                uploadId={r.upload_id}
+                                                label="Download"
+                                                className="btn btn-primary btn-sm"
+                                                onError={(text) => setMessage({ type: 'error', text })}
+                                            />
                                         </td>
                                     </tr>
                                 ))}

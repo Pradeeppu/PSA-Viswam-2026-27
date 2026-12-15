@@ -670,4 +670,21 @@ function buildReport({ upload, students, key, peers = [], reportDate }) {
     return report;
 }
 
-module.exports = { buildReport, bandFor, median, standardDeviation, clearlyAboveLevel, studentFocus, BANDS, MIN_SCHOOLS_FOR_BENCHMARK };
+// What a later report card compares with ("Since the last test"): this report's averages and NSF
+// averages, for the whole paper and, with several grades, for each grade
+function trendSummary(report, { date = '' } = {}) {
+    const part = (r) => ({
+        mean: r.overall.mean,
+        nsf: r.benchmark ? r.benchmark.mean : null,
+        subjects: Object.fromEntries(r.subjects.map(s => [s.name, { mean: s.mean, nsf: s.benchmark ?? null }]))
+    });
+    return {
+        test: report.test.name,
+        date,
+        grade: report.grade || null,
+        ...part(report),
+        grades: report.sections ? Object.fromEntries(report.sections.map(sec => [sec.grade, part(sec)])) : null
+    };
+}
+
+module.exports = { buildReport, trendSummary, bandFor, median, standardDeviation, clearlyAboveLevel, studentFocus, BANDS, MIN_SCHOOLS_FOR_BENCHMARK };

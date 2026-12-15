@@ -1,5 +1,6 @@
-// Renders a school's report card from /api/report-data/:id (the numbers are worked out
-// on the server, in report-stats.js).
+// Renders the "Detailed report for teachers" from /api/report-data/:id (the numbers are worked
+// out on the server, in report-stats.js): every question in a table, with the wrong answers most
+// students chose. The report card emailed to principals, and its guide, are simple.js.
 // All values come from uploaded Excel files, so they are only ever inserted as text
 // (textContent / text nodes), never as HTML. Never use innerHTML with report data here.
 //
@@ -70,7 +71,7 @@ function header(r) {
     return h('header', { class: 'report-head' },
         h('img', { class: 'logo', src: 'nsf-logo.png', alt: 'NorthSouth Foundation' }),
         h('div', { class: 'head-text' },
-            h('div', { class: 'eyebrow', text: 'School report card' }),
+            h('div', { class: 'eyebrow', text: 'Detailed report for teachers' }),
             h('h1', { text: r.school.name }),
             h('div', { class: 'meta', text: meta })
         )
@@ -223,124 +224,6 @@ function classesSection(r) {
             )))
         )
     );
-}
-
-// ---------- The separate guide: "How to read your report card" ----------
-// The report card itself only shows results. Every explanation lives in this guide, which is
-// made from the same data (so the grade scale, guessing level and NSF average match the report)
-// and emailed as a second PDF.
-
-function guideSection(title, ...children) {
-    return h('section', { class: 'guide-section keep' }, h('h2', { text: title }), children);
-}
-
-function terms(list) {
-    return h('dl', { class: 'terms' }, list.filter(Boolean).map(([term, text]) => [
-        h('dt', { text: term }),
-        h('dd', { text })
-    ]));
-}
-
-function renderGuide(r) {
-    const report = document.getElementById('report');
-    document.title = `How to read your report card - ${r.school.name}`;
-    const keyMode = r.mode === 'key';
-    const o = r.overall;
-
-    report.appendChild(h('header', { class: 'report-head' },
-        h('img', { class: 'logo', src: 'nsf-logo.png', alt: 'NorthSouth Foundation' }),
-        h('div', { class: 'head-text' },
-            h('div', { class: 'eyebrow', text: 'Guide' }),
-            h('h1', { text: 'How to read your report card' }),
-            h('div', { class: 'meta', text: [r.school.name, r.test.name].filter(Boolean).join('   ·   ') })
-        )
-    ));
-    report.appendChild(h('p', { class: 'guide-lead', text: 'This guide explains each part of the school report card that came with it. Keep it beside the report card while you read it.' }));
-
-    // 1. Where things are
-    const several = !!(r.sections && r.sections.length > 1);
-    const pages = [
-        ['Page 1', 'Overview', several ? 'The whole school: the average, the grades, and each grade at a glance.' : 'How the school did as a whole: the average, the grades, and each subject.'],
-        several ? ['Then', 'A section per grade', 'Each grade sat its own paper, so each grade has the pages below for its own results.'] : null,
-        keyMode ? ['', 'Focus areas', 'For each subject, the learning outcomes to work on (Areas for development) and the ones students have achieved well.'] : null,
-        ['', 'Students needing attention', keyMode ? 'Students with grade C or D, with the learning outcomes each of them should work on first.' : 'Students with grade C or D.'],
-        keyMode ? ['', 'Question by question', 'Every question in the test, with how many students answered it correctly.'] : null,
-        ['', 'Student results', 'Each student\'s score and grade in every subject.']
-    ].filter(Boolean);
-    report.appendChild(guideSection('What is in the report card',
-        h('table', { class: 'guide-table' },
-            h('tbody', {}, pages.map(([where, part, what]) => h('tr', {},
-                h('td', { class: 'guide-where', text: where }),
-                h('td', {}, h('b', { text: part })),
-                h('td', { text: what })
-            )))
-        )
-    ));
-
-    // 2. The numbers on page 1
-    const example = o.mean !== null && o.sd !== null && o.sd !== undefined
-        ? `For example, your school's average is ${pct(o.mean)} and the spread is ${points(o.sd)} points, so most students scored between ${pct(Math.max(0, o.mean - o.sd))} and ${pct(Math.min(100, o.mean + o.sd))}.`
-        : 'For example, with an average of 50% and a spread of 10 points, most students scored between 40% and 60%.';
-    report.appendChild(guideSection('The numbers on page 1',
-        terms([
-            ['School average', 'All the students\' scores added up and divided by the number of students who took the test.'],
-            ['Typical student (median)', 'The middle score: half the students scored this or more. When a few students score very low, the median shows the typical student better than the average.'],
-            ['Spread (SD)', `The standard deviation: how far a typical student's score is from the average, in percentage points. ${example} A small spread (10 points or less) means the students are at a similar level. A large spread (20 points or more) means some are far ahead and others far behind, so teaching at more than one level helps.`],
-            ['Students assessed', 'Students who took the test. A student whose answer sheet is completely empty is counted as absent and left out of every average, rather than counted as 0.'],
-            r.benchmark
-                ? ['NSF average', `The average of the ${r.benchmark.schools} schools whose results for this test have been approved, your school included. Each school counts once. Schools are not ranked.`]
-                : ['Grade B or above', 'How many students scored 50% or more overall.'],
-            ['What the results show', 'A few sentences that point out the most important things in the numbers.']
-        ])
-    ));
-
-    // 3. Grades
-    report.appendChild(guideSection('Grades',
-        h('p', { class: 'guide-text', text: 'Every student gets a grade for each subject and overall, and so do the school and each subject. A grade is a score range: it describes the score and is not a pass or fail.' }),
-        h('table', { class: 'guide-table grade-table' },
-            h('thead', {}, h('tr', {}, h('th', { text: 'Grade' }), h('th', { text: 'Score' }), h('th', { text: 'Meaning' }))),
-            h('tbody', {}, r.bands.slice().reverse().map(b => h('tr', {},
-                h('td', {}, h('span', { class: `grade-chip grade-${b.key}`, text: b.grade })),
-                h('td', { class: 'num-left', text: b.range }),
-                h('td', { text: b.name })
-            )))
-        ),
-        h('p', { class: 'guide-text muted', text: 'The grade goes with the whole-number score printed on the report card, so a score shown as 91% is always an O and 90% is always an A+.' })
-    ));
-
-    // 4. Learning outcomes and questions
-    if (keyMode) {
-        report.appendChild(guideSection('Learning outcomes and focus areas',
-            terms([
-                ['Learning outcome', 'What a question tests, such as "Division of decimal numbers". Several questions can test the same learning outcome; the report adds up their answers.'],
-                ['% correct', 'The share of right answers given by the students who took the test: for one question, or over all the questions of a learning outcome.'],
-                ['Areas for development', 'In each subject, the learning outcomes with the fewest right answers, weakest first. These are the topics to teach again first.'],
-                ['Achieved well', 'The learning outcomes most students answered correctly (50% or more, and clearly above guessing).'],
-                ['Guessing level', `With ${r.options || 4} options to choose from, a student who guesses gets about ${r.chance_level}% right. On the question-by-question pages this is the dashed line. A result near or below it was not really learnt yet.`],
-                ['Many chose ...', 'When many students chose the same wrong option, more than guessing would explain, they probably share a misunderstanding. Start by finding out why they chose it.'],
-                ['Best and Work on', 'Under each subject on the overview: the question the most students got right, and the one the fewest got right.']
-            ])
-        ));
-    }
-
-    // 5. Students
-    report.appendChild(guideSection('Students needing attention and student results',
-        terms([
-            ['Students needing attention', `Students with grade C or D (below 40%), overall and in each subject.${keyMode ? ' "Focus on" lists up to three learning outcomes each student got wrong, the ones they got most wrong first; among those, the ones most classmates got right come first, as they are usually the quickest to fix.' : ''}`],
-            ['Student results', 'One row per student, by roll number. Each subject shows the student\'s score with the grade beside it in small letters; the last two columns show the overall score and grade.']
-        ])
-    ));
-
-    // 6. Using it
-    report.appendChild(guideSection('Using the report card',
-        h('ol', { class: 'guide-steps' },
-            h('li', { text: 'Share the overview and the focus areas with the subject teachers.' }),
-            h('li', { text: keyMode ? 'Plan revision from the Areas for development, starting with outcomes where many students chose the same wrong answer.' : 'Plan revision for the subject with the lowest average first.' }),
-            h('li', { text: 'Give the teachers the list of students needing attention, with each student\'s focus topics, for extra support.' })
-        )
-    ));
-
-    report.appendChild(h('p', { class: 'sign-off', text: `Prepared by NorthSouth Foundation on ${r.report_date}. Questions about the report card? Reply to the email it came with.` }));
 }
 
 // ---------- Skill by skill ----------
@@ -556,7 +439,7 @@ function paperPages(r, report) {
 
 function render(r) {
     const report = document.getElementById('report');
-    document.title = `${r.school.name} - school report card`;
+    document.title = `${r.school.name} - detailed report for teachers`;
 
     // Page 1: the school
     report.appendChild(header(r));
@@ -602,8 +485,7 @@ async function renderReport() {
             return;
         }
 
-        if (params.get('view') === 'guide') renderGuide(data.report);
-        else render(data.report);
+        render(data.report);
         // Wait for the logo so it is in the PDF
         await Promise.all([...document.images].map(img => img.complete ? null : new Promise(done => { img.onload = img.onerror = done; })));
         document.body.dataset.ready = 'true';

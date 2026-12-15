@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <title>School report card - snapshot</title>
+    <style>
+        /* The "snapshot" report card: the same numbers as report.html, drawn so that gaps stand out.
+           Every score is coloured by one of four levels, and the level is always written next to it. */
+        @page { size: A4; }
+
+        :root {
+            --ink: #1B2733;
+            --muted: #5E6B78;
+            --line: #E2E6EB;
+            --track: #EDF0F3;
+            --navy: #1F3A5F;
+            --soft: #F5F7FA;
+
+            /* Levels (validated for colour-blind separation; amber is always labelled) */
+            --support: #D64545;
+            --developing: #E9A23B;
+            --ontrack: #2F7FD1;
+            --strong: #1E8A4C;
+            /* The same levels as cell fills, with dark text on top */
+            --support-fill: #F4B3B0;
+            --developing-fill: #F7D597;
+            --ontrack-fill: #AFCDF0;
+            --strong-fill: #A6D8B9;
+            /* Text in the level's hue, dark enough to read */
+            --support-text: #A32E2E;
+            --developing-text: #8A5A00;
+            --ontrack-text: #1D5FA6;
+            --strong-text: #146637;
+        }
+
+        * { box-sizing: border-box; }
+
+        body {
+            margin: 0;
+            font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+            font-size: 10pt;
+            line-height: 1.4;
+            color: var(--ink);
+            -webkit-print-color-adjust: exact;
+            print-color-adjust: exact;
+        }
+
+        h1, h2, h3 { margin: 0; line-height: 1.2; }
+        h2 { font-size: 12.5pt; color: var(--navy); }
+        h3 { font-size: 10.5pt; }
+        p { margin: 0; }
+
+        .page-break { break-before: page; }
+        .keep { break-inside: avoid; }
+        section { margin-top: 22px; }
+        .section-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 8px; break-after: avoid; }
+        .section-head h2 { flex: none; }
+        .section-head .section-note { text-align: right; }
+        .section-note { color: var(--muted); font-size: 8.5pt; }
+        .muted { color: var(--muted); }
+        .num { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+
+        /* ---------- Header ---------- */
+        .head { display: flex; align-items: center; gap: 18px; padding-bottom: 12px; border-bottom: 3px solid var(--navy); }
+        .head .logo { height: 44px; width: auto; }
+        .head-text { flex: 1; text-align: right; }
+        .eyebrow { font-size: 8pt; letter-spacing: .12em; text-transform: uppercase; font-weight: 700; color: var(--navy); }
+        .head h1 { font-size: 19pt; margin-top: 2px; }
+        .head .meta { color: var(--muted); font-size: 9pt; margin-top: 2px; }
+
+        .page-head { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; border-bottom: 3px solid var(--navy); padding-bottom: 8px; }
+        .page-head h2 { font-size: 17pt; }
+        .running { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; border-bottom: 1px solid var(--line); padding-bottom: 6px; margin-bottom: 4px; font-size: 8.5pt; color: var(--muted); }
+        .running strong { flex: none; }
+        .running span { text-align: right; }
+        .running strong { color: var(--navy); font-size: 10pt; }
+
+        /* ---------- Level marks ---------- */
+        .dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; flex: none; }
+        .bg-support { background: var(--support); }
+        .bg-developing { background: var(--developing); }
+        .bg-ontrack { background: var(--ontrack); }
+        .bg-strong { background: var(--strong); }
+        .fill-support { background: var(--support-fill); }
+        .fill-developing { background: var(--developing-fill); }
+        .fill-ontrack { background: var(--ontrack-fill); }
+        .fill-strong { background: var(--strong-fill); }
+        .fill-none { background: var(--soft); color: var(--muted); }
+        .pill {
+            display: inline-flex; align-items: center; gap: 5px;
+            font-size: 8pt; font-weight: 700; border-radius: 10px; padding: 1px 8px 1px 6px; white-space: nowrap;
+        }
+        .pill.support { background: #FBE6E5; color: var(--support-text); }
+        .pill.developing { background: #FCEFD6; color: var(--developing-text); }
+        .pill.ontrack { background: #E3EEFB; color: var(--ontrack-text); }
+        .pill.strong { background: #E1F3E8; color: var(--strong-text); }
+
+        /* ---------- Key numbers ---------- */
+        .kpis { display: grid; gap: 10px; margin-top: 16px; }
+        .kpi { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; }
+        .kpi-label { font-size: 8.5pt; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .kpi-value { font-size: 21pt; font-weight: 700; line-height: 1.15; height: 32px; margin-top: 2px; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+        .kpi-note { font-size: 8.5pt; color: var(--muted); margin-top: 3px; }
+        .kpi.alert .kpi-value { color: var(--support-text); }
+        .up { color: var(--strong-text); }
+        .down { color: var(--support-text); }
+
+        /* ---------- Takeaways ---------- */
+        .takeaways { list-style: none; margin: 0; padding: 10px 14px; background: var(--soft); border-radius: 8px; display: grid; gap: 6px; }
+        .takeaways li { display: grid; grid-template-columns: 16px 1fr; align-items: baseline; }
+        .mark { font-size: 9pt; font-weight: 700; }
+        .mark.good { color: var(--strong); }
+        .mark.gap { color: var(--support); }
+        .mark.info { color: var(--navy); }
+
+        /* ---------- Spread of students (one stacked bar) ---------- */
+        .stack { display: flex; height: 26px; gap: 2px; border-radius: 4px; overflow: hidden; }
+        .stack-seg { display: flex; align-items: center; justify-content: center; color: #fff; font-weight: 700; font-size: 9pt; min-width: 0; }
+        .stack-seg.developing { color: var(--ink); }
+        .legend { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 8px; }
+        .legend-item { display: flex; gap: 6px; align-items: baseline; font-size: 8.5pt; }
+        .legend-item .dot { position: relative; top: 1px; }
+        .legend-item b { display: block; font-size: 9pt; color: var(--ink); }
+        .legend-item span { color: var(--muted); }
+
+        /* ---------- Subject bars ---------- */
+        .bars { display: grid; gap: 9px; }
+        .bar-row { display: grid; grid-template-columns: 118px 1fr 66px 74px; column-gap: 12px; align-items: center; }
+        .bar-name { font-weight: 700; }
+        .bar-name small { display: block; font-weight: 400; color: var(--muted); font-size: 8pt; }
+        .bar { position: relative; height: 16px; background: var(--track); border-radius: 0 4px 4px 0; }
+        .bar-fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 0 4px 4px 0; }
+        .bar-grid { position: absolute; top: 0; bottom: 0; width: 0; border-left: 1px solid #fff; }
+        .bar-ref { position: absolute; top: -4px; bottom: -4px; width: 0; border-left: 2px solid var(--ink); }
+        .bar-value { text-align: right; font-weight: 700; font-size: 12pt; white-space: nowrap; }
+        .bar-value small { font-size: 8pt; color: var(--muted); font-weight: 600; margin-left: 3px; }
+        .gap-chip { justify-self: end; font-size: 8.5pt; font-weight: 700; border-radius: 4px; padding: 1px 6px; white-space: nowrap; }
+        .gap-chip.up { background: #E1F3E8; }
+        .gap-chip.down { background: #FBE6E5; }
+        .gap-chip.same { background: var(--soft); color: var(--muted); }
+        .bar-axis { display: grid; grid-template-columns: 118px 1fr 66px 74px; column-gap: 12px; font-size: 7.5pt; color: var(--muted); margin-top: 4px; }
+        .bar-axis .ticks { display: flex; justify-content: space-between; }
+        .bar-key { font-size: 8pt; color: var(--muted); display: flex; gap: 6px; align-items: center; }
+        .bar-key i { display: inline-block; width: 0; height: 12px; border-left: 2px solid var(--ink); }
+
+        /* ---------- Heat tables ---------- */
+        table { width: 100%; border-collapse: collapse; border-spacing: 0; }
+        th { font-size: 8pt; font-weight: 700; color: var(--muted); text-align: left; padding: 4px 6px; white-space: nowrap; vertical-align: bottom; }
+        th.num { text-align: right; }
+        td { padding: 4px 6px; font-size: 9pt; vertical-align: middle; }
+        .heat thead tr { border-bottom: 1.5px solid var(--navy); }
+        .heat tbody tr { border-bottom: 1px solid var(--line); }
+        thead { display: table-header-group; }
+        tr { break-inside: avoid; }
+        .heat td.cell { padding: 2px 3px; text-align: center; }
+        .heat .chip { display: block; text-align: center; font-weight: 700; border-radius: 3px; padding: 3px 4px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+        .heat .chip small { font-weight: 600; font-size: 7pt; margin-left: 3px; opacity: .75; }
+        .heat th.cell-head { text-align: center; }
+        .heat td.label { font-weight: 700; white-space: nowrap; }
+        .heat tbody tr.gap-row { border-bottom: none; }
+        .heat tr.gap-row td { font-size: 8.5pt; color: var(--muted); padding-top: 5px; }
+        .heat tr.gap-row td.cell { font-weight: 700; color: var(--ink); }
+        .heat tbody tr.total-row { border-top: 2px solid var(--navy); border-bottom: none; }
+        .heat td.cell, .heat td.label, .heat td.num { white-space: nowrap; }
+
+        /* ---------- Question map ---------- */
+        .qmap { display: grid; row-gap: 6px; column-gap: 2px; align-items: stretch; }
+        .qmap .q-subject { font-weight: 700; font-size: 9pt; align-self: center; padding-right: 6px; }
+        .qmap .q-cell { border-radius: 3px; text-align: center; padding: 3px 0 2px; line-height: 1.1; }
+        .qmap .q-cell b { display: block; font-size: 8.5pt; font-variant-numeric: tabular-nums; }
+        .qmap .q-cell span { display: block; font-size: 6.5pt; color: var(--ink); opacity: .7; }
+
+        /* ---------- Learning outcomes ---------- */
+        .lo-grid { display: grid; column-gap: 12px; row-gap: 0; }
+        .lo-card { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px 12px; display: grid; grid-row: span 5; grid-template-rows: subgrid; row-gap: 0; }
+        .lo-card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+        .lo-label { margin-top: 10px; font-size: 7.5pt; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
+        .lo-label.gap { color: var(--support-text); }
+        .lo-label.good { color: var(--strong-text); }
+        .lo-list { list-style: none; padding: 0; margin: 6px 0 0; display: grid; gap: 7px; align-content: start; }
+        .lo-head { display: flex; gap: 8px; align-items: baseline; }
+        .lo-name { flex: 1; font-size: 8.5pt; line-height: 1.25; }
+        .lo-value { font-weight: 700; font-size: 9pt; }
+        .lo-bar { position: relative; height: 7px; background: var(--track); border-radius: 0 3px 3px 0; margin-top: 3px; }
+        .lo-bar div { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 0 3px 3px 0; }
+
+        /* ---------- Student tables ---------- */
+        .students td { padding: 2px 6px; font-size: 8.5pt; white-space: nowrap; }
+        .students td.cell { padding: 2px 3px; }
+        .students .chip { padding: 2px 4px; font-size: 8.5pt; }
+        .students tbody tr:nth-child(even) { background: var(--soft); }
+        .students td.topics { white-space: normal; padding-top: 3px; padding-bottom: 3px; }
+        .absent { color: var(--muted); font-style: italic; }
+        .chips { display: flex; flex-wrap: wrap; gap: 3px; }
+        .topics { font-size: 8pt; color: var(--ink); }
+
+        /* ---------- Actions ---------- */
+        .actions { margin: 0; padding: 10px 14px 10px 32px; background: #EEF3F9; border-left: 4px solid var(--navy); border-radius: 0 8px 8px 0; display: grid; gap: 6px; }
+        .actions li { padding-left: 2px; }
+        .actions li::marker { font-weight: 700; color: var(--navy); }
+        .lo-note { font-size: 7.5pt; color: var(--developing-text); margin-top: 2px; }
+
+        /* ---------- Subject pages ---------- */
+        .outcomes { border-spacing: 0; }
+        .outcomes th { border-bottom: 1.5px solid var(--navy); }
+        .outcomes td { border-bottom: 1px solid var(--line); padding: 2.5px 6px; vertical-align: middle; font-size: 8.5pt; }
+        .outcomes td.num { width: 44px; }
+        .outcomes td.muted { font-size: 8pt; white-space: nowrap; }
+
+        /* ---------- Guide ---------- */
+        .guide-lead { margin-top: 14px; font-size: 10.5pt; }
+        .guide-section { margin-top: 18px; }
+        .guide-section h2 { padding-bottom: 4px; border-bottom: 1px solid var(--line); margin-bottom: 8px; }
+        .guide-text { margin-top: 6px; }
+        .guide-table { border-spacing: 0; }
+        .guide-table td { vertical-align: top; border-bottom: 1px solid var(--line); padding: 5px 6px; }
+        .guide-table th { border-bottom: 1.5px solid var(--navy); }
+        .guide-where { width: 54px; color: var(--muted); font-size: 9pt; white-space: nowrap; }
+        .guide-part { width: 30%; }
+        .grade-table { width: auto; min-width: 60%; }
+        .nowrap { white-space: nowrap; }
+        .terms { margin: 0; display: grid; grid-template-columns: 170px 1fr; column-gap: 16px; }
+        .terms dt { font-weight: 700; padding: 6px 0; border-bottom: 1px solid var(--line); }
+        .terms dd { margin: 0; padding: 6px 0; border-bottom: 1px solid var(--line); }
+        .guide-steps { margin: 0; padding-left: 20px; }
+        .guide-steps li { margin-top: 4px; }
+
+        .grade-cards { margin-top: 18px; padding: 8px 12px; background: var(--soft); border-radius: 8px; font-size: 9pt; }
+        .grade-cards b { color: var(--navy); }
+        .sign-off { margin-top: 16px; font-size: 8pt; color: var(--muted); }
+        #error { color: #A1261B; padding: 40px; }
+    </style>
+</head>
+
+<body>
+    <main id="report"></main>
+
+    <!-- Script is a separate file so the server's Content-Security-Policy can forbid inline scripts -->
+    <script src="simple.js"></script>
+</body>
+
+</html>

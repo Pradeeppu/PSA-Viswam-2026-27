@@ -1707,3 +1707,86 @@ input[type="checkbox"] {
     columns: 1;
   }
 }
+
+/* ---------- "PDFs" list of a report card (ReportFiles.jsx) ---------- */
+.report-files {
+  position: relative;
+  display: inline-block;
+}
+
+.report-files-chevron {
+  transform: rotate(90deg);
+  width: 12px;
+  height: 12px;
+}
+
+.report-files-menu {
+  position: fixed;
+  z-index: 60;
+  overflow-y: auto;
+  min-width: 270px;
+  padding: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 4px 16px rgba(27, 70, 56, 0.12);
+  text-align: left;
+}
+
+.report-files-group + .report-files-group {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.report-files-title {
+  padding: 6px 8px 2px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.report-files-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.875rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.report-files-item:hover:not(:disabled),
+.report-files-item:focus-visible {
+  background: var(--nsf-green-wash);
+  color: var(--accent-hover);
+  outline: none;
+}
+
+.report-files-item:disabled {
+  cursor: progress;
+  opacity: 0.7;
+}
+
+.report-files-item .btn-icon {
+  flex: none;
+  width: 15px;
+  height: 15px;
+}
+
+.report-files-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+  color: var(--text-muted);
+  font-size: 0.875rem;
+}

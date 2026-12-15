@@ -21,3 +21,6 @@ backend/temp_reports/
 # OS files
 Thumbs.db
 .DS_Store
+
+# Test files with real student IDs: never commit
+Test Data/

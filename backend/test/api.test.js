@@ -486,6 +486,20 @@ test('approval makes a PDF, emails it to the principal and marks the upload comp
     assert.equal(guide.status, 200);
     assert.equal(guide.buffer.subarray(0, 5).toString(), '%PDF-');
     assert.equal((await download(tokens.s2, `/generated-reports/guide_${id}.pdf`)).status, 404);
+    // The snapshot report card is made on first download, for the same people
+    const snapshot = await download(tokens.admin, `/generated-reports/snapshot_${id}.pdf`);
+    assert.equal(snapshot.status, 200);
+    assert.equal(snapshot.buffer.subarray(0, 5).toString(), '%PDF-');
+    assert.equal((await download(tokens.s1, `/generated-reports/snapshot_${id}.pdf`)).status, 200);
+    assert.equal((await download(tokens.s2, `/generated-reports/snapshot_${id}.pdf`)).status, 404);
+    // One grade: one report card, so no school summary or grade cards
+    const files = await call('GET', `/api/upload/${id}/report-files`, { token: tokens.s1 });
+    assert.equal(files.status, 200);
+    assert.equal(files.json.several, false);
+    assert.deepEqual(files.json.files.map(f => f.file), [`snapshot_${id}.pdf`, `guide_${id}.pdf`, `report_${id}.pdf`]);
+    assert.equal((await call('GET', `/api/upload/${id}/report-files`, { token: tokens.s2 })).status, 404);
+    assert.equal((await download(tokens.admin, `/generated-reports/summary_${id}.pdf`)).status, 404);
+    assert.equal((await download(tokens.admin, `/generated-reports/grade_${id}_0.pdf`)).status, 404);
 
     // Signed download links work without a login, and only for their own PDF
     const auth = require('../auth');
@@ -684,6 +698,10 @@ test('delivery status shows each school, and the date its report card was delive
 
 test('admins can preview a report card before approving it', { timeout: 120000 }, async () => {
     const id = (await uploadFile(tokens.admin, excel(goodRows))).json.upload_id;
+    // The guide and detailed report are made on first download, even before a preview
+    const early = await download(tokens.admin, `/generated-reports/guide_${id}.pdf`);
+    assert.equal(early.status, 200);
+    assert.equal(early.buffer.subarray(0, 5).toString(), '%PDF-');
     assert.equal((await call('POST', `/api/upload/${id}/preview`, { token: tokens.admin })).status, 200);
     const pdf = await download(tokens.admin, `/generated-reports/report_${id}.pdf`);
     assert.equal(pdf.status, 200);
@@ -691,6 +709,8 @@ test('admins can preview a report card before approving it', { timeout: 120000 }
     // The school cannot see it until it is approved
     assert.equal((await download(tokens.s1, `/generated-reports/report_${id}.pdf`)).status, 404);
     await call('POST', '/api/approve-upload', { token: tokens.admin, body: { upload_id: id, status: 'REJECTED' } });
+    // Rejecting removes the previewed PDFs
+    assert.equal(fs.readdirSync(process.env.REPORTS_DIR).filter(n => new RegExp(`_${id}(_\\d+)?\\.pdf$`).test(n)).length, 0);
     assert.equal((await call('POST', `/api/upload/${id}/preview`, { token: tokens.admin })).status, 409);
 });
 
@@ -1044,10 +1064,93 @@ test('grades 6, 7 and 8 in one file: each student is marked with their own grade
     assert.deepEqual(header[0], ['ROLL NO', 'NAME', 'CLASS', 'M1', 'M2', 'E1', 'E2']);
     assert.ok(!(header[1] || []).some(v => String(v ?? '').trim()), 'students start on row 2');
 
-    // The report and its guide render
+    // The report card, its guide and the detailed report for teachers render
     const id = up.json.upload_id;
-    await generatePDF(id, path.join(os.tmpdir(), `grades-${id}.pdf`), require('../auth').issueRenderToken(id));
+    await generatePDF(id, path.join(os.tmpdir(), `grades-card-${id}.pdf`), require('../auth').issueRenderToken(id), { snapshot: true });
     await generatePDF(id, path.join(os.tmpdir(), `grades-guide-${id}.pdf`), require('../auth').issueRenderToken(id), { guide: true });
+    await generatePDF(id, path.join(os.tmpdir(), `grades-${id}.pdf`), require('../auth').issueRenderToken(id));
+
+    // Approved, the principal gets a one-page school summary, a report card per grade and the guide
+    const ap = await call('POST', '/api/approve-upload', { token: tokens.admin, body: { upload_id: id, status: 'APPROVED', accept_data_warnings: true } });
+    assert.equal(ap.status, 200, ap.text);
+    assert.equal(ap.json.email_status, 'SENT');
+    const mail = await waitForMail(m => m.data.includes(`School_summary_Green_Valley_High_School_${id}.pdf`));
+    const body = decodeQP(mail.data);
+    assert.match(body, /Subject: Your school report cards: Sodhana grades 6-8 - Green Valley High\s+School/);
+    for (const g of ['6', '7', '8']) assert.match(mail.data, new RegExp(`Grade_${g}_report_card_Green_Valley_High_School_${id}\\.pdf`));
+    assert.match(mail.data, /How_to_read_your_report_card\.pdf/);
+    assert.equal((mail.data.match(/Content-Type: application\/pdf/g) || []).length, 5);
+    assert.match(body, /Five documents are attached/);
+    assert.match(body, /share each grade report card with that grade's teachers/);
+    assert.match(body.replace(/\s+/g, ' '), /download a pack with that subject's page for every grade/);
+
+    // The school can list and download every PDF: summary, grade cards, guide, subject packs, all grades
+    const list = await call('GET', `/api/upload/${id}/report-files`, { token: tokens.s1 });
+    assert.equal(list.status, 200);
+    assert.equal(list.json.several, true);
+    assert.deepEqual(list.json.files.map(f => [f.file, f.name]), [
+        [`summary_${id}.pdf`, 'School summary'],
+        [`grade_${id}_0.pdf`, 'Grade 6 report card'],
+        [`grade_${id}_1.pdf`, 'Grade 7 report card'],
+        [`grade_${id}_2.pdf`, 'Grade 8 report card'],
+        [`guide_${id}.pdf`, 'How to read the report card'],
+        [`subject_${id}_0.pdf`, 'Math: every grade'],
+        [`subject_${id}_1.pdf`, 'English: every grade'],
+        [`snapshot_${id}.pdf`, 'All grades in one PDF'],
+        [`report_${id}.pdf`, 'Detailed report for teachers']
+    ]);
+    for (const f of list.json.files) {
+        const got = await download(tokens.s1, `/generated-reports/${f.file}`);
+        assert.equal(got.status, 200, f.file);
+        assert.equal(got.buffer.subarray(0, 5).toString(), '%PDF-', f.file);
+    }
+    assert.match(list.json.files.find(f => f.file === `subject_${id}_0.pdf`).download_name, /^Math_teacher_pack_\d+\.pdf$/);
+    assert.equal((await download(tokens.s1, `/generated-reports/grade_${id}_3.pdf`)).status, 404);
+    assert.equal((await download(tokens.s1, `/generated-reports/subject_${id}_2.pdf`)).status, 404);
+    assert.equal((await download(tokens.s2, `/generated-reports/grade_${id}_0.pdf`)).status, 404);
+
+    // Deleting the upload removes every one of its PDFs
+    assert.equal((await call('DELETE', `/api/upload/${id}`, { token: tokens.admin })).status, 200);
+    const left = fs.readdirSync(process.env.REPORTS_DIR).filter(n => new RegExp(`_${id}(_\\d+)?\\.pdf$`).test(n));
+    assert.deepEqual(left, []);
+});
+
+test('the report card compares with the school\'s previous approved test', { timeout: 120000 }, async () => {
+    const school = await call('POST', '/api/schools', { token: tokens.admin, body: { school_id: 'SCH777', school_name: 'Hill Top School', contact_name: 'Principal', principal_email: 'principal.sch777@example.org', district: 'East' } });
+    assert.ok([200, 201].includes(school.status), school.text);
+    const makeKey = async (name) => {
+        const rows = ['M1', 'M2', 'S1', 'S2'].map((code, i) => ({ 'Question ID': code, Subject: code[0] === 'M' ? 'Math' : 'Science', 'Learning outcome': `Outcome ${code}`, 'Correct answer': 'ABCD'[i], Marks: 1 }));
+        return (await uploadKey(tokens.admin, excel(rows), { name })).json.answer_key.key_id;
+    };
+    const sheet = (rows, { names = true } = {}) => excel(rows.map(([roll, m1, m2, s1, s2]) => ({ 'ROLL NO': roll, NAME: names ? `Student ${roll}` : '', CLASS: '7-A', M1: m1, M2: m2, S1: s1, S2: s2 })));
+    const report = async (id) => (await call('GET', `/api/report-data/${id}`, { token: tokens.admin })).json.report;
+
+    // Sodhana 1: half right in each subject (50%). Sodhana 2: Math all right, Science half (75%)
+    const first = await uploadFile(tokens.admin, sheet([[1, 'A', 'A', 'C', 'A'], [2, 'A', 'A', 'C', 'A']]), { schoolId: 'SCH777', keyId: await makeKey('Sodhana 1') });
+    assert.equal(first.status, 200, first.text);
+    const second = await uploadFile(tokens.admin, sheet([[1, 'A', 'B', 'C', 'A'], [2, 'A', 'B', 'A', 'D']], { names: false }), { schoolId: 'SCH777', keyId: await makeKey('Sodhana 2') });
+    assert.equal(second.status, 200, second.text);
+    // Students without names: the admin is told the report card will show IDs only
+    assert.match(second.json.warnings.join(' '), /The student name column is empty, so the report card will list students by roll number or ID only/);
+
+    // Only an approved earlier test counts
+    assert.equal((await report(second.json.upload_id)).previous, null);
+    const approved = await call('POST', '/api/approve-upload', { token: tokens.admin, body: { upload_id: first.json.upload_id, status: 'APPROVED', accept_data_warnings: true } });
+    assert.equal(approved.status, 200, approved.text);
+
+    const now = await report(second.json.upload_id);
+    assert.equal(now.overall.mean, 75);
+    assert.equal(now.previous.test, 'Sodhana 1');
+    assert.equal(now.previous.mean, 50);
+    assert.deepEqual(now.previous.subjects, { Math: { mean: 50, nsf: null }, Science: { mean: 50, nsf: null } });
+    assert.equal(now.previous.grades, null);
+    assert.match(now.previous.date, /\d{2} \w{3} \d{4}/);
+    // The first test has nothing before it
+    assert.equal((await report(first.json.upload_id)).previous, null);
+
+    // The report card with "Since the last test" renders
+    const id = second.json.upload_id;
+    await generatePDF(id, path.join(os.tmpdir(), `trend-card-${id}.pdf`), require('../auth').issueRenderToken(id), { snapshot: true });
 });
 
 test('one sheet per grade: "Grade 6", "Grade 7" and "Grade 8" sheets in the answer key and in the answer sheet', { timeout: 60000 }, async () => {

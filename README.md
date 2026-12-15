@@ -21,7 +21,7 @@ Admin previews the report card ── reject (with a note) → REJECTED
 | Folder | What it is |
 |---|---|
 | `backend/` | Node/Express API, SQLite database, PDF generation (Puppeteer), upload checks |
-| `backend/report-template/` | The page that is rendered into the PDF report card |
+| `backend/report-template/` | The pages rendered into PDFs: `simple.html` (the report card and its guide), `report.html` (the detailed report for teachers) |
 | `backend/report-stats.js` | The numbers on the report card (see "The school report card" below) |
 | `frontend/` | React app: delivery status, upload, review, answer keys; a read-only report list for school logins |
 | `templates/` | The Excel templates to share: the answer key template, and a sample answer sheet |
@@ -75,7 +75,8 @@ contact number, email ID and district. The report card is emailed to the email I
   If any row has a problem, nothing is saved and the page lists the rows to fix.
 - A UDISE code can belong to one school only. School ID, name and email ID are required; the rest is optional.
 
-School logins are optional. One can only see and download its own school's report cards, once approved:
+School logins are optional. One can only see and download its own school's report cards (with the guide and the detailed
+report for teachers), once approved:
 
 ```bash
 cd backend
@@ -149,22 +150,35 @@ of every average on the report card rather than counted as 0.
 
 ## The school report card
 
-The PDF the principal receives (`backend/report-stats.js` works out the numbers, `backend/report-template/` draws them):
+`backend/report-stats.js` works out the numbers; `backend/report-template/` draws three PDFs per upload:
 
-1. **Overview**: school average, the median ("typical student"), students assessed and absent, the NSF average for the
-   same test; a few plain-language findings; the spread of scores (standard deviation); how many students got each grade (O to D); each subject's average with
-   its best-answered question and the one to work on.
-2. **Focus areas**: for each subject, the Areas for development (weakest learning outcomes, with the wrong answer most
-   students chose when one stands out) and the outcomes achieved well; classes/sections side by side.
-2a. **Students needing attention**: students with grade C or D, with the learning outcomes each should work on first.
-3. **Question by question**: every question, the share of students who got it right, and a 25% guessing line.
-4. **Student results**: every student's subject scores and grades, overall score and grade.
+- **School report card** (`simple.html`), emailed to the principal. Every score is coloured by one of four levels, with
+  the level or score printed beside the colour so it also reads in black and white: Needs support (below 40%, red),
+  Developing (40–59%, amber), On track (60–79%, blue), Strong (80% and above, green).
+  1. **Page 1, for the principal**: key numbers (average, the gap to the NSF average for the same paper, students
+     assessed, students below 40%), key takeaways, **actions for this month**, how many students are at each level, and
+     each subject with its gap to the NSF average. When the school has an earlier approved NSF test, each average also
+     shows the change **since the last test**, and the takeaways say how the gap to the NSF average changed.
+  2. **Questions and learning outcomes**: a question map (one coloured cell per question), the biggest learning gaps and
+     strengths per subject (with the wrong answer many students chose, where it points to a shared misunderstanding),
+     and classes/sections side by side with the gap between the highest and lowest.
+  3. **Students needing support**: students below 40% overall, with the learning outcomes each should work on first.
+  4. **A page per subject for the subject teacher**: every learning outcome weakest first, and the students below 40% in
+     that subject with their topics.
+  5. **Student results**: every student's scores, coloured by level.
 
-With a key for several grades, page 1 sums up the school (average, grades, a "Grades at a glance" table) and each grade
-then has its own section: overview, **Focus areas** (per subject, the learning outcomes to develop and those achieved
-well), **Students needing attention** (grade C or D, overall and per subject, each with the 2–3 learning outcomes to work
-on first), question by question, and student results. The explanations of every number are in a separate PDF, "How to
-read your report card", emailed with the report.
+  With a key for several grades (such as 6, 7 and 8), the card is split so each part goes to the people who use it:
+  - **School summary** (`?view=summary`, 1 page), emailed to the principal: page 1 for the whole school, with a
+    grade × subject table.
+  - **A report card per grade** (`?view=grade&grade=7`), emailed with the summary: the pages above for that grade
+    alone, to share with its teachers.
+  - **Subject teacher packs** (`?view=subject&subject=Math`): one subject's page for every grade, for a teacher who
+    teaches it in several grades. Downloaded from the app (made on first download), not emailed.
+  - **All grades in one PDF** (no view), downloaded from the app and linked from the email.
+- **How to read your report card** (`simple.html?view=guide`), emailed with it: what each part, colour and number means.
+  Admins and schools download any of these from the **PDFs** list next to each report.
+- **Detailed report for teachers** (`report.html`): the longer version, with every question in a table, a 25% guessing
+  line and the spread of scores. Admins and the school download it from the app.
 
 How results are presented, so that low marks are shown fairly and usefully, never hidden or inflated:
 

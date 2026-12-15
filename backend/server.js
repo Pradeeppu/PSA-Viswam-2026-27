@@ -18,7 +18,7 @@ const { parseAnswerKey, markAnswerSheet, subjectsOf } = require('./answer-key');
 const { keyGrades, sheetGrade } = require('./grades');
 const templates = require('./templates');
 const mailer = require('./mailer');
-const { buildReport } = require('./report-stats');
+const { buildReport, trendSummary } = require('./report-stats');
 const { checkSchool, parseSchoolSheet, schoolsWorkbook } = require('./schools');
 const { dataChecks } = require('./data-checks');
 
@@ -177,15 +177,104 @@ function removeFile(filePath) {
     }
 }
 
+// The PDFs of an upload:
+//   snapshot_N.pdf    the school report card (report-template/simple.html). Emailed to the principal
+//                     when the test has one grade; with several grades it holds every grade in one PDF
+//   summary_N.pdf     several grades: the one-page school summary, emailed to the principal
+//   grade_N_I.pdf     several grades: the report card of the I-th grade (0, 1, ...), emailed with the summary
+//   subject_N_I.pdf   several grades: the I-th subject's teacher pack (its page for every grade)
+//   guide_N.pdf       "How to read your report card", emailed with the report card(s)
+//   report_N.pdf      the "Detailed report for teachers": every question in a table (report.html)
+// Any of the first four that is missing (such as for reports approved before it existed) is made
+// when it is first downloaded or emailed.
 const reportPath = (uploadId) => path.join(REPORTS_DIR, `report_${Number(uploadId)}.pdf`);
-// "How to read your report card": the explanations, emailed as a second PDF with the report
 const guidePath = (uploadId) => path.join(REPORTS_DIR, `guide_${Number(uploadId)}.pdf`);
+const snapshotPath = (uploadId) => path.join(REPORTS_DIR, `snapshot_${Number(uploadId)}.pdf`);
+const summaryPath = (uploadId) => path.join(REPORTS_DIR, `summary_${Number(uploadId)}.pdf`);
+const gradePath = (uploadId, i) => path.join(REPORTS_DIR, `grade_${Number(uploadId)}_${Number(i)}.pdf`);
+const subjectPath = (uploadId, i) => path.join(REPORTS_DIR, `subject_${Number(uploadId)}_${Number(i)}.pdf`);
+const PDF_NAME = /^(?:(report|guide|snapshot|summary)_(\d+)|(grade|subject)_(\d+)_(\d+))\.pdf$/;
 
-// Makes the report card and its guide
-async function makePdfs(uploadId) {
-    await generatePDF(uploadId, reportPath(uploadId), auth.issueRenderToken(uploadId));
-    await generatePDF(uploadId, guidePath(uploadId), auth.issueRenderToken(uploadId), { guide: true });
+// Removes every PDF of an upload
+function removeUploadPdfs(uploadId) {
+    const id = String(Number(uploadId));
+    let names = [];
+    try { names = fs.readdirSync(REPORTS_DIR); } catch { return; }
+    for (const name of names) {
+        const m = PDF_NAME.exec(name);
+        if (m && (m[2] || m[4]) === id) removeFile(path.join(REPORTS_DIR, name));
+    }
 }
+
+// The upload's report data, as the report pages get it from /api/report-data
+async function loadReport(upload) {
+    const [students, key] = await Promise.all([
+        db.getStudentsByUpload(upload.upload_id),
+        upload.key_id ? db.getAnswerKey(upload.key_id) : null
+    ]);
+    const peers = key ? await db.getPeerResults(key.key_id, upload.school_id) : [];
+    return buildReport({ upload, students, key, peers, reportDate: reportDateOf() });
+}
+
+// The grades of a test with several grades (none for one grade), and the subjects that have a
+// subject page in some grade: what the split PDFs are made of
+async function reportParts(upload) {
+    const report = await loadReport(upload);
+    const grades = report.sections ? report.sections.map(x => x.grade) : [];
+    const subjects = [];
+    if (grades.length > 1 && report.mode === 'key' && report.as_percent) {
+        for (const sec of report.sections) {
+            for (const s of sec.subjects) {
+                if (s.mean !== null && s.outcomes && s.outcomes.length && !subjects.includes(s.name)) subjects.push(s.name);
+            }
+        }
+    }
+    return { grades: grades.length > 1 ? grades : [], subjects };
+}
+
+const SUMMARY_PDF = { view: 'summary', footer: 'School summary' };
+const gradePdf = (grade) => ({ view: 'grade', grade, footer: `Grade ${grade} report card` });
+const subjectPdf = (subject) => ({ view: 'subject', subject, footer: `${subject}: subject teacher pack` });
+
+// Makes a PDF if it is not there yet (one job per file at a time)
+const pdfJobs = new Map();
+function ensurePdf(uploadId, file, options) {
+    if (fs.existsSync(file)) return Promise.resolve(file);
+    if (!pdfJobs.has(file)) {
+        pdfJobs.set(file, generatePDF(uploadId, file, auth.issueRenderToken(uploadId), options)
+            .then(() => file)
+            .finally(() => pdfJobs.delete(file)));
+    }
+    return pdfJobs.get(file);
+}
+const ensureSnapshot = (uploadId) => ensurePdf(uploadId, snapshotPath(uploadId), { snapshot: true });
+
+// Makes (again) every PDF that is emailed or kept: the subject packs wait until they are downloaded
+async function makePdfs(uploadId) {
+    removeUploadPdfs(uploadId);
+    const upload = await db.getUpload(uploadId);
+    const { grades } = upload ? await reportParts(upload) : { grades: [] };
+    await generatePDF(uploadId, snapshotPath(uploadId), auth.issueRenderToken(uploadId), { snapshot: true });
+    if (grades.length) {
+        await generatePDF(uploadId, summaryPath(uploadId), auth.issueRenderToken(uploadId), SUMMARY_PDF);
+        for (const [i, grade] of grades.entries()) {
+            await generatePDF(uploadId, gradePath(uploadId, i), auth.issueRenderToken(uploadId), gradePdf(grade));
+        }
+    }
+    await generatePDF(uploadId, guidePath(uploadId), auth.issueRenderToken(uploadId), { guide: true });
+    await generatePDF(uploadId, reportPath(uploadId), auth.issueRenderToken(uploadId));
+}
+
+// File names people see when they download or receive a PDF
+const namePart = (value) => safeFileName(value).replace(/\s+/g, '_');
+const downloadNames = {
+    snapshot: (id, parts) => (parts.grades.length ? `Report_card_all_grades_${id}.pdf` : `Report_Card_${id}.pdf`),
+    summary: (id) => `School_summary_${id}.pdf`,
+    grade: (id, parts, i) => `Grade_${namePart(parts.grades[i])}_report_card_${id}.pdf`,
+    subject: (id, parts, i) => `${namePart(parts.subjects[i])}_teacher_pack_${id}.pdf`,
+    guide: (id) => `How_to_read_report_card_${id}.pdf`,
+    report: (id) => `Detailed_report_for_teachers_${id}.pdf`
+};
 
 // ============================================
 // Helpers
@@ -239,26 +328,35 @@ async function loadAccessibleUpload(req, res, { allowRenderToken = false } = {})
 
 // Makes sure the PDF exists, emails it to the principal and records the outcome.
 // Once the email has gone the upload is COMPLETED.
+// One grade: the report card and its guide. Several grades: the school summary, a report card
+// per grade, and the guide.
+async function emailedPdfs(upload) {
+    const id = upload.upload_id;
+    const school = namePart(upload.school_name || upload.school_id);
+    const { grades } = await reportParts(upload);
+    const documents = [];
+    if (grades.length) {
+        documents.push({ kind: 'summary', path: await ensurePdf(id, summaryPath(id), SUMMARY_PDF), filename: `School_summary_${school}_${id}.pdf` });
+        for (const [i, grade] of grades.entries()) {
+            documents.push({ kind: 'grade', grade, path: await ensurePdf(id, gradePath(id, i), gradePdf(grade)), filename: `Grade_${namePart(grade)}_report_card_${school}_${id}.pdf` });
+        }
+    } else {
+        documents.push({ kind: 'card', path: await ensureSnapshot(id), filename: `Report_${school}_${id}.pdf` });
+    }
+    documents.push({ kind: 'guide', path: await ensurePdf(id, guidePath(id), { guide: true }), filename: 'How_to_read_your_report_card.pdf' });
+    return documents;
+}
+
 async function sendReportEmail(upload) {
     const uploadId = upload.upload_id;
-    const pdfPath = reportPath(uploadId);
-    const guideFile = guidePath(uploadId);
-    if (!fs.existsSync(pdfPath)) {
-        await generatePDF(uploadId, pdfPath, auth.issueRenderToken(uploadId));
-    }
-    if (!fs.existsSync(guideFile)) {
-        await generatePDF(uploadId, guideFile, auth.issueRenderToken(uploadId), { guide: true });
-    }
     const result = await mailer.reportEmail({
         to: upload.principal_email,
         schoolName: upload.school_name,
         testName: upload.key_name,
-        pdfPath,
-        pdfName: `Report_${safeFileName(upload.school_name || upload.school_id).replace(/\s+/g, "_")}_${uploadId}.pdf`,
-        guidePath: guideFile,
-        guideName: 'How_to_read_your_report_card.pdf',
-        // Signed, expiring link to this one PDF (only included when the server is reachable from outside)
-        downloadUrl: `${PUBLIC_BASE_URL}/generated-reports/report_${uploadId}.pdf?token=${auth.issueDownloadToken(uploadId)}`
+        documents: await emailedPdfs(upload),
+        // Signed, expiring link to the whole card, every grade in one PDF (only included when the
+        // server is reachable from outside)
+        downloadUrl: `${PUBLIC_BASE_URL}/generated-reports/snapshot_${uploadId}.pdf?token=${auth.issueDownloadToken(uploadId)}`
     });
     await db.setEmailStatus(uploadId, result.status, result.error);
     if (result.status === 'SENT') await db.markUploadDelivered(uploadId);
@@ -307,9 +405,11 @@ app.post('/api/auth/login', loginLimiter, handle(async (req, res) => {
 
 // Generated PDFs: a logged-in admin/own school, or the signed link from the principal's email
 app.get('/generated-reports/:filename', handle(async (req, res) => {
-    const match = /^(report|guide)_(\d+)\.pdf$/.exec(req.params.filename);
-    const uploadId = match ? parseId(match[2]) : null;
-    const isGuide = !!match && match[1] === 'guide';
+    const match = PDF_NAME.exec(req.params.filename);
+    const uploadId = match ? parseId(match[2] || match[4]) : null;
+    const kind = match ? match[1] || match[3] : null;
+    const index = match && match[5] !== undefined ? Number(match[5]) : null;
+    const isGuide = kind === 'guide';
     if (!uploadId) return res.status(404).send('File not found');
 
     let allowed = auth.verifyUploadToken(req.query.token, auth.TOKEN.DOWNLOAD, uploadId);
@@ -319,33 +419,81 @@ app.get('/generated-reports/:filename', handle(async (req, res) => {
     }
     if (!allowed) return res.status(req.user ? 404 : 401).send(req.user ? 'File not found' : 'Link is invalid or has expired');
 
-    const filePath = isGuide ? guidePath(uploadId) : reportPath(uploadId);
-    // Reports made before the guide existed get their guide on first download
-    if (isGuide && !fs.existsSync(filePath) && fs.existsSync(reportPath(uploadId))) {
-        await generatePDF(uploadId, filePath, auth.issueRenderToken(uploadId), { guide: true });
+    if (['snapshot', 'summary', 'grade', 'subject'].includes(kind)) {
+        const upload = await db.getUpload(uploadId);
+        if (!upload) return res.status(404).send('File not found');
+        const parts = await reportParts(upload);
+        let file;
+        if (kind === 'snapshot') file = await ensureSnapshot(uploadId);
+        else if (kind === 'summary' && parts.grades.length) file = await ensurePdf(uploadId, summaryPath(uploadId), SUMMARY_PDF);
+        else if (kind === 'grade' && index < parts.grades.length) file = await ensurePdf(uploadId, gradePath(uploadId, index), gradePdf(parts.grades[index]));
+        else if (kind === 'subject' && index < parts.subjects.length) file = await ensurePdf(uploadId, subjectPath(uploadId, index), subjectPdf(parts.subjects[index]));
+        if (!file) return res.status(404).send('File not found');
+        return res.download(file, downloadNames[kind](uploadId, parts, index));
     }
-    if (!fs.existsSync(filePath)) return res.status(404).send('File not found');
-    res.download(filePath, isGuide ? `How_to_read_report_card_${uploadId}.pdf` : `Report_Card_${uploadId}.pdf`);
+
+    // Made on first download when missing (an upload not previewed yet, or made before the guide existed)
+    const filePath = isGuide
+        ? await ensurePdf(uploadId, guidePath(uploadId), { guide: true })
+        : await ensurePdf(uploadId, reportPath(uploadId), {});
+    res.download(filePath, downloadNames[kind](uploadId));
 }));
+
+const reportDateOf = (value) => new Date(value || Date.now()).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: REPORT_TIMEZONE });
+
+// The school's previous test, summed up for "Since the last test" on the report card (null if none)
+async function previousTest(upload) {
+    if (!upload.key_id) return null;
+    const prev = await db.getPreviousUpload(upload.school_id, upload.upload_id, upload.key_id);
+    if (!prev) return null;
+    const [students, key, peers] = await Promise.all([
+        db.getStudentsByUpload(prev.upload_id),
+        db.getAnswerKey(prev.key_id),
+        db.getPeerResults(prev.key_id, prev.school_id)
+    ]);
+    if (!key) return null;
+    const report = buildReport({ upload: prev, students, key, peers, reportDate: '' });
+    return trendSummary(report, { date: reportDateOf(toIsoUtc(prev.reviewed_at || prev.uploaded_at)) });
+}
 
 // Report data: admin/own school, or headless Chrome holding a render token for this upload
 app.get('/api/report-data/:id', handle(async (req, res) => {
     const upload = await loadAccessibleUpload(req, res, { allowRenderToken: true });
     if (!upload) return;
-
-    const [students, key] = await Promise.all([
-        db.getStudentsByUpload(upload.upload_id),
-        upload.key_id ? db.getAnswerKey(upload.key_id) : null
-    ]);
-    const peers = key ? await db.getPeerResults(key.key_id, upload.school_id) : [];
-    const report = buildReport({
-        upload,
-        students,
-        key,
-        peers,
-        reportDate: new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: REPORT_TIMEZONE })
-    });
+    const report = await loadReport(upload);
+    report.previous = await previousTest(upload);
     res.json({ success: true, report });
+}));
+
+// The PDFs that can be downloaded for an upload (admin, or the school once it is approved).
+// Each is made on first download if it is not there yet.
+app.get('/api/upload/:id/report-files', auth.requireAuth, handle(async (req, res) => {
+    const upload = await loadAccessibleUpload(req, res);
+    if (!upload) return;
+    const id = upload.upload_id;
+    const parts = await reportParts(upload);
+    const file = (kind, name, group, index = null) => ({
+        file: index === null ? `${kind}_${id}.pdf` : `${kind}_${id}_${index}.pdf`,
+        download_name: downloadNames[kind](id, parts, index),
+        name,
+        group
+    });
+    const several = parts.grades.length > 0;
+    const files = several
+        ? [
+            file('summary', 'School summary', 'emailed'),
+            ...parts.grades.map((g, i) => file('grade', `Grade ${g} report card`, 'emailed', i)),
+            file('guide', 'How to read the report card', 'emailed'),
+            ...parts.subjects.map((s, i) => file('subject', `${s}: every grade`, 'subject', i)),
+            file('snapshot', 'All grades in one PDF', 'more'),
+            file('report', 'Detailed report for teachers', 'more')
+        ]
+        : [
+            file('snapshot', 'Report card', 'emailed'),
+            file('guide', 'How to read the report card', 'emailed'),
+            file('report', 'Detailed report for teachers', 'more')
+        ];
+    res.json({ success: true, several, files });
 }));
 
 // ============================================
@@ -657,8 +805,7 @@ async function deleteUploadAndFiles(uploadId) {
     if (!upload) return false;
     await db.deleteUpload(uploadId); // students go with it (ON DELETE CASCADE)
     removeFile(upload.file_path);
-    removeFile(reportPath(uploadId));
-    removeFile(guidePath(uploadId));
+    removeUploadPdfs(uploadId);
     return true;
 }
 
@@ -715,6 +862,7 @@ app.post('/api/approve-upload', auth.requireRole('admin'), handle(async (req, re
         if (status === 'REJECTED') {
             // The reason is shown to the school so they know what to fix
             await db.transitionUploadStatus(uploadId, 'PENDING', 'REJECTED', req.user.username, notes || null);
+            removeUploadPdfs(uploadId); // previewed PDFs of data that will not be used
             return res.json({ success: true, message: 'Upload rejected', upload_id: uploadId, status });
         }
 
@@ -738,13 +886,11 @@ app.post('/api/approve-upload', auth.requireRole('admin'), handle(async (req, re
         }
 
         // Make the PDFs first, so a failure leaves the upload PENDING and it can be retried
-        const pdfPath = reportPath(uploadId);
         await makePdfs(uploadId);
 
         const changed = await db.transitionUploadStatus(uploadId, 'PENDING', 'APPROVED', req.user.username, reviewNotes || null);
         if (!changed) {
-            removeFile(pdfPath);
-            removeFile(guidePath(uploadId));
+            removeUploadPdfs(uploadId);
             return res.status(409).json({ error: 'Upload status changed while processing' });
         }
 

@@ -1,7 +1,8 @@
 // Sends the app's two emails through Gmail (or any SMTP server) with Nodemailer:
 //   1. "New upload" to the NSF admin when a school uploads a file
 //   2. The report card to the principal when an upload is approved, with the guide
-//      "How to read your report card" as a second PDF
+//      "How to read your report card". A test with several grades sends a one-page school
+//      summary and a report card per grade instead of one report card.
 // Every send returns { status: 'SENT' | 'FAILED' | 'SKIPPED', error }.
 const nodemailer = require('nodemailer');
 
@@ -106,37 +107,52 @@ const isLocalAddress = (url) => /^https?:\/\/(localhost|127\.|\[::1\])/i.test(ur
 
 // ---------- The emails ----------
 
-// A greeting only: every number is in the attached report card, and the attached guide
-// explains how to read it, so the email does not repeat either
-function reportEmail({ to, schoolName, testName, pdfPath, pdfName, guidePath, guideName, downloadUrl }) {
+// What each attached PDF is, for the list in the email
+function describe(doc) {
+    switch (doc.kind) {
+        case 'summary': return ['School summary', 'One page for you: the school\'s results grade by grade and subject by subject, key takeaways and actions for this month.'];
+        case 'grade': return [`Grade ${doc.grade} report card`, `For the grade ${doc.grade} teachers: the grade's results and learning gaps, a page for each subject teacher, the students who need support, and every student's result.`];
+        case 'guide': return ['How to read your report card', 'A short guide that explains each part of the report card.'];
+        default: return ['School report card', 'Page 1 sums up your school\'s results and suggests actions for this month. Then a page for each subject teacher, the students who need support, and every student\'s result.'];
+    }
+}
+
+const COUNT_WORDS = ['No', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten'];
+
+// A greeting only: every number is in the attached report card(s), and the attached guide
+// explains how to read them, so the email does not repeat either.
+// documents: [{ kind: 'card' | 'summary' | 'grade' | 'guide', grade?, path, filename }]
+function reportEmail({ to, schoolName, testName, documents = [], downloadUrl }) {
     if (!to) return Promise.resolve({ status: 'FAILED', error: 'This school has no principal email address' });
-    const subject = `Your school report card${testName ? `: ${testName}` : ''} - ${schoolName}`;
+    const several = documents.some(d => d.kind === 'grade');
+    const subject = `Your school report card${several ? 's' : ''}${testName ? `: ${testName}` : ''} - ${schoolName}`;
     const testPhrase = testName ? `the ${testName} assessment` : 'the NSF assessment';
     // A link only helps when the server can be reached from outside this computer
     const link = downloadUrl && !isLocalAddress(downloadUrl) ? downloadUrl : null;
-    const attachments = [{ filename: pdfName, path: pdfPath, contentType: 'application/pdf' }];
-    if (guidePath) attachments.push({ filename: guideName || 'How_to_read_your_report_card.pdf', path: guidePath, contentType: 'application/pdf' });
+    const attachments = documents.map(d => ({ filename: d.filename, path: d.path, contentType: 'application/pdf' }));
+    const count = documents.length === 1 ? 'One document is' : `${COUNT_WORDS[documents.length] || documents.length} documents are`;
+    const linkText = several ? 'You can also download every grade in one PDF here for the next 7 days:' : 'You can also download the report card here for the next 7 days:';
     const item = (name, text) => `<tr><td style="padding:10px 0;border-bottom:1px solid #e6ece9;vertical-align:top;width:34px;"><div style="width:22px;height:22px;border-radius:4px;background:#E7F0EC;color:${GREEN};font-weight:bold;font-size:12px;text-align:center;line-height:22px;">PDF</div></td><td style="padding:10px 0;border-bottom:1px solid #e6ece9;"><strong>${escapeHtml(name)}</strong><br><span style="color:#5b6b65;">${escapeHtml(text)}</span></td></tr>`;
 
-    const html = layout('Your school report card is ready', `
+    const html = layout(several ? 'Your school report cards are ready' : 'Your school report card is ready', `
 <p>Dear Principal,</p>
 <p>Warm greetings from NorthSouth Foundation!</p>
 <p>Thank you, and your teachers, for taking part in ${escapeHtml(testPhrase)} and for supporting your students through it. We are happy to share the results of <strong>${escapeHtml(schoolName)}</strong> with you.</p>
-<p style="margin-bottom:4px;">Two documents are attached to this email:</p>
+<p style="margin-bottom:4px;">${count} attached to this email:</p>
 <table role="presentation" cellspacing="0" cellpadding="0" style="width:100%;border-collapse:collapse;margin:0 0 18px;">
-${item('School report card', 'Your school\'s results: how the students did in each subject, their strengths, the topics to focus on next, and every student\'s result.')}
-${guidePath ? item('How to read your report card', 'A short guide that explains each part of the report card.') : ''}
+${documents.map(d => item(...describe(d))).join('\n')}
 </table>
-${link ? `<p>You can also download the report card here for the next 7 days:</p><p>${button(link, 'Download the report card')}</p>` : ''}
+${several ? '<p>Please share each grade report card with that grade\'s teachers. A teacher who teaches one subject in several grades can also download a pack with that subject\'s page for every grade, from the School Reports website.</p>' : ''}
+${link ? `<p>${escapeHtml(linkText)}</p><p>${button(link, several ? 'Download all grades' : 'Download the report card')}</p>` : ''}
 <p>We hope it helps you and your teachers plan the next steps for your students. If you have any questions, simply reply to this email.</p>
 <p>With warm regards,<br><strong>NorthSouth Foundation</strong><br>School Reports team</p>`, 'NorthSouth Foundation · School Reports');
 
     const text = `Dear Principal,\n\nWarm greetings from NorthSouth Foundation!\n\n` +
         `Thank you, and your teachers, for taking part in ${testPhrase} and for supporting your students through it. We are happy to share the results of ${schoolName} with you.\n\n` +
-        'Two documents are attached to this email:\n' +
-        "- School report card: your school's results: how the students did in each subject, their strengths, the topics to focus on next, and every student's result.\n" +
-        (guidePath ? '- How to read your report card: a short guide that explains each part of the report card.\n' : '') +
-        (link ? `\nYou can also download the report card here for the next 7 days: ${link}\n` : '') +
+        `${count} attached to this email:\n` +
+        documents.map(d => { const [name, text] = describe(d); return `- ${name}: ${text}\n`; }).join('') +
+        (several ? "\nPlease share each grade report card with that grade's teachers. A teacher who teaches one subject in several grades can also download a pack with that subject's page for every grade, from the School Reports website.\n" : '') +
+        (link ? `\n${linkText} ${link}\n` : '') +
         '\nWe hope it helps you and your teachers plan the next steps for your students. If you have any questions, simply reply to this email.\n\n' +
         'With warm regards,\nNorthSouth Foundation\nSchool Reports team\n';
     return send({ to, subject, html, text, attachments });

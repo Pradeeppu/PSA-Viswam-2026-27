@@ -7,6 +7,9 @@ function internalBaseUrl() {
     return process.env.INTERNAL_BASE_URL || `http://127.0.0.1:${process.env.PORT || 3000}`;
 }
 
+// For the page footer, which Chrome reads as HTML
+const escapeHtml = (value) => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
 // One Chrome is started on first use and shared by all PDF jobs (each gets its own tab).
 // Starting and stopping Chrome per report made every approval take ~20 seconds on Windows.
 let browserPromise = null;
@@ -42,9 +45,13 @@ async function closeBrowser() {
  * @param {number|string} uploadId
  * @param {string} outputPath
  * @param {string} renderToken short-lived token allowing this page to read only this upload's data
- * @param {{ guide?: boolean }} [options] guide: make "How to read your report card" instead of the report
+ * @param {{ guide?: boolean, snapshot?: boolean, view?: string, grade?: string, subject?: string, footer?: string }} [options]
+ *   snapshot: the school report card (simple.html), every grade in one card; guide: its guide
+ *   "How to read your report card"; view 'summary' / 'grade' (with grade) / 'subject' (with subject):
+ *   the school summary, one grade's report card, a subject teacher's pack (see simple.js);
+ *   none of these: the "Detailed report for teachers" (report.html). footer: text at the foot of each page.
  */
-async function generatePDF(uploadId, outputPath, renderToken, { guide = false } = {}) {
+async function generatePDF(uploadId, outputPath, renderToken, { guide = false, snapshot = false, view = null, grade = null, subject = null, footer = null } = {}) {
     if (!renderToken) throw new Error('generatePDF needs a render token');
 
     const browser = await getBrowser();
@@ -69,7 +76,13 @@ async function generatePDF(uploadId, outputPath, renderToken, { guide = false } 
         await page.setExtraHTTPHeaders({ Authorization: `Bearer ${renderToken}` });
         await page.setViewport({ width: 703, height: 1000, deviceScaleFactor: 2 }); // A4 less the page margins, at 96dpi
 
-        const reportUrl = `${base}/report-template/report.html?id=${encodeURIComponent(uploadId)}${guide ? '&view=guide' : ''}`;
+        const query = new URLSearchParams({ id: String(uploadId) });
+        if (guide) query.set('view', 'guide');
+        else if (view) query.set('view', view);
+        if (grade !== null) query.set('grade', String(grade));
+        if (subject !== null) query.set('subject', String(subject));
+        const simple = snapshot || guide || !!view;
+        const reportUrl = `${base}/report-template/${simple ? 'simple.html' : 'report.html'}?${query}`;
         await page.goto(reportUrl, { waitUntil: 'networkidle0', timeout: 60000 });
 
         // report.js sets data-ready="true" (or "error") on <body> when it has finished
@@ -90,7 +103,7 @@ async function generatePDF(uploadId, outputPath, renderToken, { guide = false } 
             displayHeaderFooter: true,
             headerTemplate: '<span></span>',
             footerTemplate: `<div style="width:100%;padding:0 12mm;font-family:'Segoe UI',Arial,sans-serif;font-size:7.5px;color:#5B6B65;display:flex;justify-content:space-between;">
-                <span>NorthSouth Foundation · ${guide ? 'How to read your report card' : 'School report card'}</span>
+                <span>NorthSouth Foundation · ${escapeHtml(footer || (guide ? 'How to read your report card' : 'School report card'))}</span>
                 <span>Page <span class="pageNumber"></span> of <span class="totalPages"></span></span>
             </div>`
         });

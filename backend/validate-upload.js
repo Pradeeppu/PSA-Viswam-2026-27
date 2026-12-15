@@ -107,7 +107,10 @@ function validateRows(rawRows, schoolId, { checkScores = true } = {}) {
             cols
         };
     }
-    if (!cols.name) warnings.push('No student name column found; students will be identified by roll number only.');
+    // Teachers act on the report card's student lists, which an ID alone does not help with
+    const namesMissing = 'so the report card will list students by roll number or ID only, and teachers will need a separate list to see who is who. To show names, add a NAME column (and a CLASS column with the section, such as 7-A).';
+    if (!cols.name) warnings.push(`No student name column found, ${namesMissing}`);
+    else if (rows.every(({ row }) => isBlank(row[cols.name]))) warnings.push(`The student name column is empty, ${namesMissing}`);
     if (!cols.roll) warnings.push('No roll number column found; duplicate students cannot be detected.');
 
     const seenRoll = new Map();

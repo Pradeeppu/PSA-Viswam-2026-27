@@ -42,17 +42,19 @@ The system is designed to streamline the assessment reporting process for the No
 - The list shall be searchable, filterable by state and downloadable as a CSV file.
 
 #### 3.3 PDF Report Generation
-- Upon approval, the system shall automatically generate a comprehensive PDF report card.
-- The report shall include:
-    - An overview: school average, median, students assessed and absent, the NSF average for the same test, plain-language findings, the standard deviation (spread) of scores, the number of students with each grade (O to D), and each subject's average with its best and weakest question.
-    - Focus areas per subject by learning outcome: the Areas for development (weakest outcomes, with the most common wrong answer where it points to a shared misunderstanding) and the outcomes achieved well, and a comparison of classes/sections. An outcome is achieved, and a wrong answer a misunderstanding, only when it is clearly above guessing level for the number of students.
-    - Students needing attention: students with grade C or D overall and per subject, each with the 2-3 learning outcomes to work on first.
-    - For a test taken by grades 6, 7 and 8 (one answer key and one answer sheet, each with a sheet per grade), a school summary followed by a section per grade; each student is marked with their own grade's questions.
-    - When the average is near or below guessing level (25% with four options), a plain statement of that, presenting the results as a baseline.
-    - A question-by-question page (% of students correct).
-- The explanations of each number shall be in a separate PDF, "How to read your report card", emailed with the report.
-    - A student list with subject scores and grades, overall score and grade.
-- The system shall use Puppeteer to render the report from a dynamic HTML template (`report.html`).
+- Upon approval, the system shall automatically generate the school report card, its guide "How to read your report card" and a detailed report for teachers (downloadable). For a test with one grade, the report card and the guide are emailed.
+- For a test with several grades, the system shall also generate a one-page school summary and a report card per grade, and email the summary, the grade report cards and the guide (instead of one long report card). A subject teacher pack (one subject's page for every grade) and the whole card with every grade shall be downloadable.
+- The school report card shall colour every score by one of four levels (below 40%, 40-59%, 60-79%, 80% and above) and always print the score or level beside the colour, and shall include:
+    - Page 1 for the principal: school average, the gap to the NSF average for the same paper, students assessed and absent, students below 40%, key takeaways, actions for this month, the number of students at each level, and each subject with its gap to the NSF average (or, before there is one, to the school's overall average).
+    - Since the last test: when the school has an earlier approved NSF test with another answer key, the change in each average since then, and the change in the gap to the NSF average where both tests have one.
+    - A question map (share of students correct per question), the biggest learning gaps and strengths per subject (with the wrong answer many students chose where it points to a shared misunderstanding), and classes/sections side by side with the gap between them. An outcome is a strength, and a wrong answer a misunderstanding, only when it is clearly above guessing level for the number of students.
+    - Students needing support: students below 40% overall, each with the 2-3 learning outcomes to work on first.
+    - A page per subject for the subject teacher: every learning outcome weakest first, and the students below 40% in that subject with their topics.
+    - For a test taken by grades 6, 7 and 8 (one answer key and one answer sheet, each with a sheet per grade), a school summary with a grade by subject table, followed by a section per grade; each student is marked with their own grade's questions.
+    - A student list with subject scores and grades, overall score and grade, coloured by level.
+- The detailed report for teachers shall include the plain-language findings, the standard deviation (spread) of scores, the number of students with each grade (O to D), a question-by-question page (% of students correct, with a guessing line), and a plain statement when the average is near or below guessing level.
+- The explanations of each number shall be in the guide, not on the report card.
+- The system shall use Puppeteer to render the PDFs from HTML templates (`simple.html`, `report.html`).
 
 #### 3.4 Automated Workflow (email)
 - The system shall send the final report as an attachment to the principal upon approval, and mark the upload COMPLETED once it has been sent.

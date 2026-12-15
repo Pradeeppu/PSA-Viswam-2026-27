@@ -60,22 +60,29 @@ function saveBlob(blob, fileName) {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-// Downloads a generated report PDF using the logged-in session
+// Downloads the school report card (with several grades: every grade in one PDF). Made on first
+// download for reports approved before it existed
 export async function downloadReport(uploadId) {
-    const response = await axios.get(`${API_BASE}/generated-reports/report_${uploadId}.pdf`, {
+    const response = await axios.get(`${API_BASE}/generated-reports/snapshot_${uploadId}.pdf`, {
         headers: { Authorization: `Bearer ${session.token}` },
         responseType: 'blob'
     });
     saveBlob(response.data, `Report_Card_${uploadId}.pdf`);
 }
 
-// Downloads the guide "How to read your report card" that is emailed with the report
-export async function downloadGuide(uploadId) {
-    const response = await axios.get(`${API_BASE}/generated-reports/guide_${uploadId}.pdf`, {
+// Every PDF of a report card, for the "PDFs" list: [{ file, download_name, name, group }]
+export async function getReportFiles(uploadId) {
+    const { data } = await api.get(`/upload/${uploadId}/report-files`);
+    return data.files || [];
+}
+
+// Downloads one PDF from that list (made on the server on first download)
+export async function downloadReportFile(file, fileName) {
+    const response = await axios.get(`${API_BASE}/generated-reports/${encodeURIComponent(file)}`, {
         headers: { Authorization: `Bearer ${session.token}` },
         responseType: 'blob'
     });
-    saveBlob(response.data, `How_to_read_report_card_${uploadId}.pdf`);
+    saveBlob(response.data, fileName);
 }
 
 // Downloads an Excel template from the API (e.g. '/templates/answer-key'), named as the server says

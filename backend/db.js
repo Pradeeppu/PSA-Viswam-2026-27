@@ -398,6 +398,20 @@ const db = {
         return peers;
     },
 
+    // The school's latest approved test before this upload, with a different answer key: what the
+    // report card compares with under "Since the last test"
+    async getPreviousUpload(schoolId, uploadId, keyId) {
+        const rows = await this.query(`
+            SELECT u.*, k.name AS key_name
+            FROM uploads u
+            JOIN answer_keys k ON u.key_id = k.key_id
+            WHERE u.school_id = ? AND u.upload_id < ? AND u.key_id != ? AND u.status IN ('APPROVED', 'COMPLETED')
+            ORDER BY u.upload_id DESC
+            LIMIT 1
+        `, [schoolId, uploadId, keyId]);
+        return rows[0] || null;
+    },
+
     async getStudentsBySchool(schoolId) {
         return await this.query('SELECT * FROM students WHERE school_id = ? ORDER BY created_at DESC', [schoolId]);
     },
