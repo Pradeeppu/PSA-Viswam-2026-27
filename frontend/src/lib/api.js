@@ -69,6 +69,15 @@ export async function downloadReport(uploadId) {
     saveBlob(response.data, `Report_Card_${uploadId}.pdf`);
 }
 
+// Downloads the guide "How to read your report card" that is emailed with the report
+export async function downloadGuide(uploadId) {
+    const response = await axios.get(`${API_BASE}/generated-reports/guide_${uploadId}.pdf`, {
+        headers: { Authorization: `Bearer ${session.token}` },
+        responseType: 'blob'
+    });
+    saveBlob(response.data, `How_to_read_report_card_${uploadId}.pdf`);
+}
+
 // Downloads an Excel template from the API (e.g. '/templates/answer-key'), named as the server says
 export async function downloadTemplate(apiPath, fallbackName) {
     const response = await api.get(apiPath, { responseType: 'blob' });

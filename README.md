@@ -123,15 +123,24 @@ share the copies in `templates/` (re-create them with `node backend/scripts/expo
 | **Answer key** (`templates/NSF answer key template.xlsx`) | NSF admin, once per test | **Answer keys** page → *Answer key template* |
 | **Answer sheet** for one test | NSF admin, once per school | **Upload** page → choose the test → *Download answer sheet* (or **Answer keys** page → *Answer sheet*) |
 
-**Answer key** ("Answer Key" sheet): one row per question with `Question ID` (e.g. M1), `Subject`, `Skill / question`,
-`Correct answer` (A–E; several accepted answers as `B/C`) and `Marks` (default 1). It comes pre-filled with the Grade 7
-sample questions (60 rows, 20 per subject; the skills for questions 16–20 are left for you to write); change them to
-match the test. A key that does not have 20 questions per subject is saved with a warning. Upload it on the **Answer keys** page with a test name. A key is refused,
+**Answer key**: one sheet per grade ("Grade 6", "Grade 7", "Grade 8"; the sheet name gives the grade), with one row per
+question: `Question ID` (e.g. M1), `Subject`, `Learning outcome` (what the question tests, e.g. "Division of decimal
+numbers"; questions testing the same outcome share the same text; "Skill / question" is read the same way),
+`Correct answer` (A–E; several accepted answers as `B/C`) and `Marks` (default 1). Grades 6, 7 and 8 sit different
+papers, and each grade may reuse the same Question IDs. Delete the sheets of grades that do not take the test.
+The answer sheet downloaded for the key has the same grade sheets, each with that grade's questions: students go on the
+sheet of their grade, and are marked with their own grade's questions. CLASS can hold the section (6-A) or stay empty;
+a class of another grade on a sheet (7-A on "Grade 6") is refused. Instead of grade sheets, a key can also be one sheet
+with a `Grade` column, and then the grade comes from the `CLASS` column of the answer sheet ("7", "7-A", "VII" and
+"Grade 7" all mean grade 7). A key with no grades applies to every student.
+Every grade sheet comes pre-filled with the Grade 7 sample questions (60 rows, 20 per subject; the learning outcomes for
+questions 16–20 are left for you to write); change them to each grade's paper. A key that does not have 20 questions per subject is saved with a warning. Upload it on the **Answer keys** page with a test name. A key is refused,
 with a list of rows to fix, if a Question ID is empty or repeated, a subject or correct answer is missing, an answer is not
 A–E, or marks are not a positive number. A key that has marked uploads cannot be deleted until those uploads are.
 
-**Answer sheet** ("Student Data" sheet): `ROLL NO`, `NAME`, `CLASS`, then one column per question code, with the skill in
-row 2. Pick the option each student chose from a dropdown (A–D, or A–E if the key uses E) and leave a cell empty if
+**Answer sheet** (one sheet per grade, or "Student Data" for a key without grades): `ROLL NO`, `NAME`, `CLASS`, then one
+column per question code in row 1; students start on row 2. The learning outcomes are only in the answer key (an older
+sheet with a "Skill" row 2 is still read). Pick the option each student chose from a dropdown (A–D, or A–E if the key uses E) and leave a cell empty if
 the question was not answered. On upload the server marks it: each student gets `<Subject> %` per subject, `% Score`
 overall, and 100 (right) or 0 (wrong) per question, so the report's average for a question is the % of students who got it
 right. The chosen options are stored too. An answer sheet is also refused if a question column is missing or a cell holds
@@ -143,24 +152,48 @@ of every average on the report card rather than counted as 0.
 The PDF the principal receives (`backend/report-stats.js` works out the numbers, `backend/report-template/` draws them):
 
 1. **Overview**: school average, the median ("typical student"), students assessed and absent, the NSF average for the
-   same test; a few plain-language findings; how the students spread across four bands; each subject's average with
+   same test; a few plain-language findings; the spread of scores (standard deviation); how many students got each grade (O to D); each subject's average with
    its best-answered question and the one to work on.
-2. **Strengths and next steps**: the five questions most students got right, the five to revisit first (with the wrong
-   answer most students chose, when one stands out), classes/sections side by side, and how to read the report.
-3. **Skill by skill**: every question, the share of students who got it right, and a 25% guessing line.
-4. **Student results**: every student's subject scores, overall score and band.
+2. **Focus areas**: for each subject, the Areas for development (weakest learning outcomes, with the wrong answer most
+   students chose when one stands out) and the outcomes achieved well; classes/sections side by side.
+2a. **Students needing attention**: students with grade C or D, with the learning outcomes each should work on first.
+3. **Question by question**: every question, the share of students who got it right, and a 25% guessing line.
+4. **Student results**: every student's subject scores and grades, overall score and grade.
+
+With a key for several grades, page 1 sums up the school (average, grades, a "Grades at a glance" table) and each grade
+then has its own section: overview, **Focus areas** (per subject, the learning outcomes to develop and those achieved
+well), **Students needing attention** (grade C or D, overall and per subject, each with the 2–3 learning outcomes to work
+on first), question by question, and student results. The explanations of every number are in a separate PDF, "How to
+read your report card", emailed with the report.
 
 How results are presented, so that low marks are shown fairly and usefully, never hidden or inflated:
 
 - **Absent students are left out** of averages (a blank answer sheet is not a score of 0), and counted separately.
-- **Bands, not fail grades**: Advanced (75%+), Proficient (50–74%), Developing (35–49%), Beginning (below 35%).
+- **Grades on the FDR / NSF scale**: O 91–100% (Outstanding), A+ 80–90% (Excellent), A 70–79% (Very good), B+ 60–69% (Good), B 50–59% (Above average), C+ 40–49% (Average), C 30–39% (Below average), D below 30% (Needs improvement). A grade is given on the whole-number % printed on the report, so the printed % and grade always agree. Grades are fixed score ranges, not pass or fail.
+- **Standard deviation (spread)**: shown for the school and for each subject (sample SD, the same as Excel's STDEV.S). The report says so in words when scores are widely spread (SD 20 points or more: teach at more than one level) or close together (10 or less).
+- **OMR / FDR answer sheets** are read as they come from the scanner: subject names on row 1 and headings on row 2, a "Student Id" column as the roll number, a paper code column (ignored), and answers with two or more options marked ("BD"), which are counted as wrong with a warning.
 - **Median next to the average**: a few very low scores pull the average down; the median shows the typical student.
 - **Compared with other NSF schools on the same test**, because 40% means more on a hard test. Shown only when at
   least 3 schools' results are approved (so no single school's score can be worked out from it), each school counted
   once. Schools are never ranked.
-- **Strengths first**, then focus areas; a wrong answer is pointed out only when more students chose it than the right
-  one, and at least 30% did (a shared misunderstanding, not guessing). A section is called the highest only when it
-  leads the next by 5 points or more.
+- **Strengths first**, then focus areas. With four options guessing gives about 25%, so a question is only called a
+  strength, and a wrong answer a shared misunderstanding, when it is clearly further above guessing than luck would take
+  it (the threshold depends on how many students took the test). A subject or section is called the highest only when
+  it leads the next by 5 points or more.
+- **Near or below guessing level**, the report says so plainly and presents the results as a baseline for measuring
+  growth. Where many answers are blank, it gives the share right among the questions students answered.
+
+### Very low scores and data checks
+
+Very low scores are often a data problem rather than a learning problem. Before an answer-key upload is approved, the
+admin sees **data checks**: answers typed one column out of place, a key that looks wrong for many questions, answers
+that look like guessing, many blank answers, copied sheets, sheets that are nearly all one letter, and scores below what
+guessing would give (`backend/data-checks.js`). An upload with a warning can only be approved after the admin confirms
+the data is right; the confirmation is kept in the upload's notes.
+
+[docs/LOW-SCORES.md](docs/LOW-SCORES.md) shows how six worst cases (every student at 25% or below) come out, and lists
+the risks to check before such a report is sent. Sample files for all of them are in
+[samples/low-scores](samples/low-scores).
 
 Files that already contain scores (no test chosen) are still accepted through the API, as before.
 

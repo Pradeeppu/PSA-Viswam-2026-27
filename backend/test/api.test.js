@@ -323,16 +323,17 @@ test('answer key template: admins only, with the sample questions and instructio
     assert.equal(t.status, 200);
     assert.match(t.type, /spreadsheetml/);
     const wb = xlsx.read(t.buffer);
-    assert.deepEqual(wb.SheetNames, ['Answer Key', 'How to fill']);
-    const rows = xlsx.utils.sheet_to_json(wb.Sheets['Answer Key']);
+    // One sheet per grade; the sheet name gives the grade
+    assert.deepEqual(wb.SheetNames, ['Grade 6', 'Grade 7', 'Grade 8', 'How to fill']);
+    const rows = xlsx.utils.sheet_to_json(wb.Sheets['Grade 7']);
     // 60 questions, 20 per subject
     assert.equal(rows.length, 60);
     for (const subject of ['Math', 'Science', 'English']) assert.equal(rows.filter(r => r.Subject === subject).length, 20);
-    assert.deepEqual(Object.keys(rows[0]), ['Question ID', 'Subject', 'Skill / question', 'Marks']);
+    assert.deepEqual(Object.keys(rows[0]), ['Question ID', 'Subject', 'Learning outcome', 'Marks']);
     // Uploaded as it is, it is refused: the correct answers are still empty
     const up = await uploadKey(tokens.admin, t.buffer);
     assert.equal(up.status, 400);
-    assert.match(up.json.details[0], /M1 has no correct answer/);
+    assert.match(up.json.details[0], /^Row 2 \(Grade 6 sheet\): M1 has no correct answer/);
 });
 
 test('answer keys with problems are refused with a list of rows to fix', async () => {
@@ -368,7 +369,7 @@ test('schools answer with options; the server marks them with the key', async ()
     assert.equal(seen.questions, undefined);
     assert.equal((await call('GET', `/api/answer-keys/${key.key_id}`, { token: tokens.s1 })).status, 403);
 
-    // The school's template for this test: codes as headings, skills in row 2, no answers in it
+    // The school's template for this test: codes as headings in row 1, students from row 2, no answers in it
     const t = await download(tokens.s1, `/api/answer-keys/${key.key_id}/template`);
     assert.equal(t.status, 200);
     assert.match(t.disposition, /Grade 7 test - answer sheet\.xlsx/);
@@ -377,7 +378,7 @@ test('schools answer with options; the server marks them with the key', async ()
     const sheet = wb.Sheets['Student Data'];
     const top = xlsx.utils.sheet_to_json(sheet, { header: 1 }).slice(0, 2);
     assert.deepEqual(top[0], ['ROLL NO', 'NAME', 'CLASS', 'M1', 'M2', 'S1']);
-    assert.equal(top[1][3], 'Math: Adding fractions');
+    assert.ok(!(top[1] || []).some(v => String(v ?? '').trim()), 'row 2 is for students: learning outcomes stay in the answer key');
     assert.ok(!t.buffer.toString('latin1').includes('A/D'));
 
     // Fill the downloaded template and upload it
@@ -385,11 +386,11 @@ test('schools answer with options; the server marks them with the key', async ()
         [1, 'Anitha K', '7-A', 'b', 'C', 'D'],   // all right (S1 accepts A or D; lower case is fine)
         [2, 'Ravi Teja', '7-A', 'A', 'C', ''],   // M1 wrong, M2 right (2 marks), S1 not answered
         [1, 'Salma B', '7-B', '', '', '']        // nothing answered
-    ], { origin: 'A3' });
+    ], { origin: 'A2' });
     const up = await uploadFile(tokens.admin, xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' }), { keyId: key.key_id });
     assert.equal(up.status, 200, up.text);
     assert.equal(up.json.total_students, 3);
-    assert.match(up.json.warnings.join(' '), /1 student has no answers filled in \(row 5\); they are counted as absent/);
+    assert.match(up.json.warnings.join(' '), /1 student has no answers filled in \(row 4\); they are counted as absent/);
 
     const stored = await call('GET', `/api/upload/${up.json.upload_id}`, { token: tokens.admin });
     const [anitha, ravi, salma] = stored.json.students.map(s => JSON.parse(s.response_data));
@@ -460,7 +461,12 @@ test('approval makes a PDF, emails it to the principal and marks the upload comp
 
     const mail = await waitForMail(m => m.to.includes('principal.sch001@example.org') && m.data.includes(`Report_Green_Valley_High_School_${id}.pdf`));
     const body = decodeQP(mail.data);
-    assert.match(body, /Subject: School report card - Green Valley High School/);
+    assert.match(body, /Subject: Your school report card - Green Valley High School/);
+    // A greeting only: the numbers are in the report card, explained by the attached guide
+    assert.match(body, /Warm greetings from NorthSouth Foundation/);
+    assert.ok(!/Students:|Report number/.test(body), 'the email does not repeat numbers from the report');
+    assert.match(mail.data, /filename="?How_to_read_your_report_card\.pdf"?/);
+    assert.equal((mail.data.match(/Content-Type: application\/pdf/g) || []).length, 2);
     assert.match(body, /From: "?NSF School Reports"? <reports@example\.org>/);
     // Gmail app passwords are shown with spaces; they are sent without
     assert.deepEqual(smtp.logins.at(-1), { user: 'reports@example.org', pass: 'abcdefghijklmnop' });
@@ -476,6 +482,10 @@ test('approval makes a PDF, emails it to the principal and marks the upload comp
     // Once approved, the school can see it and download its report card
     assert.equal((await call('GET', `/api/upload/${id}`, { token: tokens.s1 })).status, 200);
     assert.equal((await download(tokens.s1, `/generated-reports/report_${id}.pdf`)).status, 200);
+    const guide = await download(tokens.s1, `/generated-reports/guide_${id}.pdf`);
+    assert.equal(guide.status, 200);
+    assert.equal(guide.buffer.subarray(0, 5).toString(), '%PDF-');
+    assert.equal((await download(tokens.s2, `/generated-reports/guide_${id}.pdf`)).status, 404);
 
     // Signed download links work without a login, and only for their own PDF
     const auth = require('../auth');
@@ -757,12 +767,17 @@ test('schools list downloads as Excel and imports back: adds, updates, all or no
 
 // ---------- Report card numbers ----------
 
-test('report card: absent left out, bands, NSF average only with 3+ schools, wrong-answer hints', () => {
-    const { buildReport, median, bandFor } = require('../report-stats');
+test('report card: absent left out, O to D grades, SD, NSF average only with 3+ schools, wrong-answer hints', () => {
+    const { buildReport, median, bandFor, standardDeviation, BANDS } = require('../report-stats');
     assert.equal(median([3, 1, 2]), 2);
     assert.equal(median([4, 1, 2, 3]), 2.5);
-    assert.deepEqual([0, 34.9, 35, 50, 74.9, 75, 100].map(bandFor),
-        ['beginning', 'beginning', 'developing', 'proficient', 'proficient', 'advanced', 'advanced']);
+    // Graded on the whole-number % the report prints: 29.5 prints as 30% (C), 90.4 as 90% (A+), 90.5 as 91% (O)
+    assert.deepEqual([0, 29.4, 29.5, 39.4, 40, 49.6, 59.9, 69, 79.4, 90, 90.4, 90.5, 100].map(k => BANDS.find(b => b.key === bandFor(k)).grade),
+        ['D', 'D', 'C', 'C', 'C+', 'B', 'B+', 'B+', 'A', 'A+', 'A+', 'O', 'O']);
+    assert.equal(bandFor(null), null);
+    // Sample SD, as Excel's STDEV.S
+    assert.equal(Math.round(standardDeviation([2, 4, 4, 4, 5, 5, 7, 9]) * 1000) / 1000, 2.138);
+    assert.equal(standardDeviation([50]), null);
 
     const key = {
         name: 'Test', class_name: '7',
@@ -788,16 +803,29 @@ test('report card: absent left out, bands, NSF average only with 3+ schools, wro
     assert.deepEqual(r.participation, { listed: 5, assessed: 4, absent: 1 });
     assert.equal(r.overall.mean, 43.8);
     assert.equal(r.overall.median, 37.5);
-    assert.deepEqual(r.overall.bands.map(b => b.count), [2, 0, 1, 1]);
+    // Scores 100, 50, 25, 0: two D, one B, one O (lowest grade first)
+    assert.deepEqual(r.overall.bands.map(b => `${b.grade}:${b.count}`), ['D:2', 'C:0', 'C+:0', 'B:1', 'B+:0', 'A:0', 'A+:0', 'O:1']);
+    assert.equal(r.overall.sd, 42.7);
+    assert.equal(r.overall.band, 'c_plus', 'the school average 43.8% is a C+');
+    assert.deepEqual(r.subjects.map(s => `${s.name} ${s.mean} sd ${s.sd}`), ['Math 37.5 sd 47.9', 'English 50 sd 40.8']);
+    assert.deepEqual(r.students[0].grades, { Math: 'o', English: 'o' });
+    assert.ok(!r.findings.some(f => /spread|close together/.test(f)), 'no spread sentence for fewer than 5 students');
+    const six = [...students, student('7-B', 4, { M1: 'A', M2: 'B', E1: 'C', E2: 'D' }), student('7-B', 5, { M1: 'C', M2: 'C', E1: 'A', E2: 'A' })];
+    const spread = buildReport({ upload, students: six, key, reportDate: '1 Jan 2027' });
+    assert.ok(spread.findings.some(f => f.startsWith('Scores are widely spread (standard deviation 46 points; most students scored between 0% and 92%)')), spread.findings.join('\n'));
+    const even = buildReport({ upload, key, reportDate: '1 Jan 2027', students: Array.from({ length: 6 }, (_, i) => student('7', i, { M1: 'A', M2: 'B', E1: 'C', E2: 'A' })) });
+    assert.ok(even.findings.some(f => f.startsWith('Scores are close together (standard deviation 0 points; nearly everyone scored about 75%)')), even.findings.join('\n'));
+    assert.ok(r.findings.some(f => f.includes('got grade B or above (50% or more), and 1 of them A+ or O')), r.findings.join('\n'));
     assert.equal(r.benchmark, null, 'two schools are not enough for a comparison');
     assert.deepEqual(r.students.map(s => `${s.class}/${s.roll}`), ['7-A/1', '7-A/2', '7-B/1', '7-B/2', '7-B/3']);
     assert.equal(r.students[4].overall, null);
 
-    // M2: 25% right, 75% chose C: a shared misunderstanding
+    // M2: 25% right, 3 of 4 chose C. With only 4 students that is not clearly more than luck,
+    // so it is not called a misunderstanding (it would be with 40 students: see the next test)
     const m2 = r.questions.find(q => q.code === 'M2');
     assert.equal(m2.pct_correct, 25);
     assert.deepEqual(m2.top_wrong, { option: 'C', pct: 75 });
-    assert.equal(m2.misunderstood, true);
+    assert.equal(m2.misunderstood, false);
     assert.equal(r.questions.find(q => q.code === 'E1').misunderstood, false);
     assert.match(r.findings.join(' '), /4 of 5 students took the test/);
     // 7-A (75%) vs 7-B (12.5%): a clear gap, so it is mentioned
@@ -807,6 +835,312 @@ test('report card: absent left out, bands, NSF average only with 3+ schools, wro
     // School averages 43.8, 25 and 50: each school counts once
     assert.deepEqual(withPeers.benchmark && { schools: withPeers.benchmark.schools, mean: withPeers.benchmark.mean }, { schools: 3, mean: 39.6 });
     assert.match(withPeers.findings.join(' '), /4 points above the average of the 3 NSF schools/);
+});
+
+// ---------- Very low scores ----------
+
+// 40 students, 12 questions (4 per subject), options A-D; build(i) gives student i's answers
+function lowKey() {
+    const questions = [];
+    for (const [prefix, subject] of [['M', 'Math'], ['S', 'Science'], ['E', 'English']]) {
+        for (let i = 1; i <= 4; i++) questions.push({ code: `${prefix}${i}`, subject, skill: `${subject} skill ${i}`, correct: ['A'], marks: 1 });
+    }
+    return { name: 'Low test', class_name: '7', questions };
+}
+const lowStudents = (build) => Array.from({ length: 40 }, (_, i) => ({
+    class: i < 20 ? '7-A' : '7-B', roll_number: String(i + 1), student_name: `S${i + 1}`, answers: JSON.stringify(build(i))
+}));
+const upload7 = { school_id: 'SCH001', school_name: 'Green Valley', district: 'North' };
+
+test('very low scores: guessing gets no invented strengths or misunderstandings, and is called a baseline', () => {
+    const { buildReport } = require('../report-stats');
+    const key = lowKey();
+    // Every option chosen equally often (B, C, D, A in turn): exactly what guessing looks like, 25% right
+    const r = buildReport({ upload: upload7, key, reportDate: '1 Jan 2027', students: lowStudents(i => Object.fromEntries(key.questions.map((q, j) => [q.code, 'BCDA'[(i + j) % 4]]))) });
+    assert.equal(r.overall.mean, 25);
+    assert.equal(r.strengths_clear, false, 'no question is clearly above guessing');
+    assert.equal(r.questions.filter(q => q.misunderstood).length, 0);
+    assert.equal(r.questions.filter(q => q.tag === 'strength').length, 0);
+    const text = r.findings.join(' ');
+    assert.match(text, /picking at random gives about 25%\. The school average is close to that level/);
+    assert.match(text, /baseline/);
+    assert.match(text, /No question was answered correctly by clearly more students than guessing/);
+    assert.doesNotMatch(text, /strongest subject/);
+    assert.doesNotMatch(text, /misunderstanding/);
+});
+
+test('very low scores: a real shared mistake and real strengths still show, and blanks are explained', () => {
+    const { buildReport } = require('../report-stats');
+    const key = lowKey();
+    // M1 known by 70%; in M2 60% choose C; everything else spread evenly; S3 and S4 mostly blank (unfinished)
+    const answers = (i) => {
+        const a = Object.fromEntries(key.questions.map((q, j) => [q.code, 'BCDA'[(i + j) % 4]]));
+        a.M1 = i < 28 ? 'A' : 'B';
+        a.M2 = i < 24 ? 'C' : 'BDA'[i % 3];
+        if (i >= 8) { delete a.S3; delete a.S4; delete a.E3; delete a.E4; delete a.M3; delete a.M4; }
+        return a;
+    };
+    const r = buildReport({ upload: upload7, key, reportDate: '1 Jan 2027', students: lowStudents(answers) });
+    assert.ok(r.overall.mean <= 30, `mean ${r.overall.mean}`);
+    const q = (code) => r.questions.find(x => x.code === code);
+    assert.equal(q('M1').above_chance, true);
+    assert.equal(q('M1').tag, 'strength');
+    assert.equal(r.strengths_clear, true);
+    assert.equal(q('M2').misunderstood, true, '60% chose C with 40 students: clearly not luck');
+    const text = r.findings.join(' ');
+    assert.match(text, /of the answers were left blank, mostly in the last questions of each section\. Of the questions students did answer, \d+% were right/);
+    assert.match(text, /In 1 question more students chose one particular wrong answer/);
+});
+
+test('very low scores from unfinished papers are not called guessing', () => {
+    const { buildReport } = require('../report-stats');
+    // Only the first question of each section answered, and answered right: 25% overall, 100% of answers right
+    const r = buildReport({ upload: upload7, key: lowKey(), reportDate: '1 Jan 2027', students: lowStudents(() => ({ M1: 'A', S1: 'A', E1: 'A' })) });
+    assert.equal(r.overall.mean, 25);
+    assert.equal(r.answers.right_of_answered, 100);
+    const text = r.findings.join(' ');
+    assert.doesNotMatch(text, /picking at random/);
+    assert.match(text, /75% of the answers were left blank, mostly in the last questions of each section\. Of the questions students did answer, 100% were right: the average is low mainly because questions were left unanswered/);
+});
+
+test('data checks catch shifted columns, a suspicious key, guessing, blanks, copies and one-letter sheets', () => {
+    const { dataChecks } = require('../data-checks');
+    const key = lowKey();
+    const codes = (checks) => checks.map(c => c.code);
+    const right = Object.fromEntries(key.questions.map(q => [q.code, 'A']));
+    // About 70% right, each sheet different (a simple repeatable hash of student and question)
+    const hash = (i, j) => (((i + 1) * 2654435761) ^ ((j + 1) * 40503)) >>> 0;
+    const varied = (i) => Object.fromEntries(key.questions.map((q, j) => [q.code, hash(i, j) % 100 < 70 ? 'A' : 'BCD'[hash(i, j) % 3]]));
+
+    // A good school (about 70% right, varied sheets): nothing to report
+    assert.deepEqual(dataChecks({ questions: key.questions, students: lowStudents(varied) }), []);
+
+    // Answers typed one column to the right in every subject (a key with varied letters, students mostly right)
+    const lettered = key.questions.map((q, j) => ({ ...q, correct: ['ABCD'[j % 4]] }));
+    const shifted = dataChecks({
+        questions: lettered,
+        students: lowStudents(i => {
+            const real = Object.fromEntries(lettered.map((q, j) => [q.code, hash(i, j) % 100 < 80 ? q.correct[0] : 'ABCD'[(j + 1) % 4]]));
+            const out = {};
+            for (const p of ['M', 'S', 'E']) for (let n = 2; n <= 4; n++) out[`${p}${n}`] = real[`${p}${n - 1}`];
+            return out;
+        })
+    });
+    assert.ok(codes(shifted).includes('shifted'), JSON.stringify(codes(shifted)));
+
+    // Key says A but 90% chose B in every question: the key looks wrong, and 10% right is far below guessing
+    const keyWrong = dataChecks({ questions: key.questions, students: lowStudents(i => Object.fromEntries(key.questions.map(q => [q.code, i % 10 ? 'B' : 'A']))) });
+    const mw = keyWrong.find(c => c.code === 'majority_wrong');
+    assert.equal(mw.level, 'warning');
+    assert.equal(mw.items.length, 12);
+    assert.match(mw.items[0], /M1: 90% chose B, key says A/);
+    assert.ok(codes(keyWrong).includes('below_chance'));
+
+    // Options chosen evenly: guessing
+    assert.ok(codes(dataChecks({ questions: key.questions, students: lowStudents(i => Object.fromEntries(key.questions.map((q, j) => [q.code, 'ABCD'[(i + j) % 4]]))) })).includes('guessing'));
+
+    // Only the first question of each section answered: blanks at the end, answered ones mostly right
+    const blanks = dataChecks({ questions: key.questions, students: lowStudents(() => ({ M1: 'A', S1: 'A', E1: 'A' })) }).find(c => c.code === 'blanks');
+    assert.equal(blanks.level, 'warning');
+    assert.match(blanks.detail, /last questions of each section.*100% were right/);
+
+    // Students with every answer right have identical sheets: that is not copying
+    assert.deepEqual(dataChecks({ questions: key.questions, students: lowStudents(() => right) }), []);
+
+    // Two identical sheets with the same wrong answers, and one all-B sheet
+    const sheets = lowStudents(varied);
+    sheets[4].answers = sheets[5].answers = JSON.stringify({ ...right, M1: 'B', M2: 'C', S1: 'D', E4: 'B' });
+    sheets[9].answers = JSON.stringify(Object.fromEntries(key.questions.map(q => [q.code, 'B'])));
+    const copies = dataChecks({ questions: key.questions, students: sheets });
+    assert.deepEqual(copies.find(c => c.code === 'duplicates').items, ['Roll 5 (7-A), 6 (7-A)']);
+    assert.deepEqual(copies.find(c => c.code === 'one_letter').items, ['Roll 10 (7-A)']);
+
+    // Absent students are not counted as blanks, copies or one-letter sheets
+    assert.deepEqual(dataChecks({ questions: key.questions, students: [...lowStudents(varied), { roll_number: '99', answers: '{}' }, { roll_number: '98', answers: '{}' }] }), []);
+});
+
+test('admins see the data checks after uploading and when reviewing, and must confirm them to approve', { timeout: 120000 }, async () => {
+    const key = (await uploadKey(tokens.admin, excel(keyRows), { name: 'Checks test' })).json.answer_key;
+    // Every student marks the same wrong option for M1 and S1
+    const rows = Array.from({ length: 12 }, (_, i) => ({ 'ROLL NO': 300 + i, NAME: `Kid ${i}`, CLASS: '7', M1: 'D', M2: i % 2 ? 'C' : 'A', S1: 'C' }));
+    const up = await uploadFile(tokens.admin, excel(rows), { keyId: key.key_id });
+    assert.equal(up.status, 200, up.text);
+    assert.ok(Array.isArray(up.json.data_checks));
+    assert.ok(up.json.data_checks.some(c => c.code === 'majority_wrong'), JSON.stringify(up.json.data_checks));
+
+    const detail = await call('GET', `/api/upload/${up.json.upload_id}`, { token: tokens.admin });
+    assert.ok(detail.json.data_checks.some(c => c.code === 'majority_wrong'));
+
+    // Approving needs a confirmation while there are warnings, and the confirmation is recorded
+    const id = up.json.upload_id;
+    const blocked = await call('POST', '/api/approve-upload', { token: tokens.admin, body: { upload_id: id, status: 'APPROVED' } });
+    assert.equal(blocked.status, 409);
+    assert.equal(blocked.json.code, 'DATA_WARNINGS');
+    assert.ok(blocked.json.details.some(d => /answer key/.test(d)));
+    assert.equal((await call('GET', `/api/upload/${id}`, { token: tokens.admin })).json.upload.status, 'PENDING');
+    const ok = await call('POST', '/api/approve-upload', { token: tokens.admin, body: { upload_id: id, status: 'APPROVED', accept_data_warnings: true } });
+    assert.equal(ok.status, 200, ok.text);
+    const after = (await call('GET', `/api/upload/${id}`, { token: tokens.admin })).json.upload;
+    assert.match(after.review_notes || after.notes || '', /Approved despite data warnings/);
+});
+
+test('grades 6, 7 and 8 in one file: each student is marked with their own grade\'s key; the report has a section per grade', { timeout: 60000 }, async () => {
+    const keyRows = [
+        ...[['6', 'A', 'B', 'C', 'D', 'Fractions', 'Fractions', 'Verbs', 'Idioms'],
+            ['7', 'B', 'C', 'A', 'B', 'Decimals', 'Angles', 'Punctuation', 'Synonyms'],
+            ['VIII', 'C', 'D', 'B', 'C', 'Ratio', 'Ratio', 'Tenses', 'Tenses']].flatMap(([grade, m1, m2, e1, e2, l1, l2, l3, l4]) => [
+            { Grade: grade, 'Question ID': 'M1', Subject: 'Math', 'Learning outcome': l1, 'Correct answer': m1 },
+            { Grade: grade, 'Question ID': 'M2', Subject: 'Math', 'Learning outcome': l2, 'Correct answer': m2 },
+            { Grade: grade, 'Question ID': 'E1', Subject: 'English', 'Learning outcome': l3, 'Correct answer': e1 },
+            { Grade: grade, 'Question ID': 'E2', Subject: 'English', 'Learning outcome': l4, 'Correct answer': e2 }
+        ])
+    ];
+    const created = await uploadKey(tokens.admin, excel(keyRows), { name: 'Sodhana grades 6-8', className: '' });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    assert.equal(created.json.answer_key.question_count, 12);
+    const keyId = created.json.answer_key.key_id;
+
+    const row = (cls, roll, m1, m2, e1, e2) => ({ 'Roll No': roll, Class: cls, M1: m1, M2: m2, E1: e1, E2: e2 });
+    // A grade the key does not have, or no class at all, is refused: the student could not be marked
+    const bad = await uploadFile(tokens.admin, excel([row('9', 1, 'A', 'A', 'A', 'A'), row('', 2, 'A', 'A', 'A', 'A')]), { keyId });
+    assert.equal(bad.status, 400);
+    assert.match(bad.json.details.join('\n'), /Row 2: student 1 is in grade 9, but this answer key only has grades 6, 7 and 8/);
+    assert.match(bad.json.details.join('\n'), /Row 3: student 2 has no class or grade/);
+
+    const up = await uploadFile(tokens.admin, excel([
+        row('6A', 1, 'A', 'B', 'C', 'D'),   // grade 6: all right, 100
+        row('6A', 2, 'C', 'C', 'C', 'A'),   // grade 6: Math 0, English 50
+        row('7', 1, 'B', 'C', 'A', 'B'),    // grade 7: all right with the grade 7 key
+        row('7', 2, 'A', 'B', 'C', 'D'),    // grade 6's answers: all wrong in grade 7
+        row('VIII-B', 1, 'C', 'D', 'B', 'C') // grade 8 (Roman numerals): all right
+    ]), { keyId });
+    assert.equal(up.status, 200, JSON.stringify(up.json));
+    assert.ok(Array.isArray(up.json.data_checks));
+
+    const r = (await call('GET', `/api/report-data/${up.json.upload_id}`, { token: tokens.admin })).json.report;
+    assert.deepEqual(r.sections.map(x => x.grade), ['6', '7', '8']);
+    assert.equal(r.overall.mean, 65, '(100 + 25 + 100 + 0 + 100) / 5');
+    assert.deepEqual(r.sections.map(x => x.overall.mean), [62.5, 50, 100]);
+    assert.ok(r.findings.some(f => f.startsWith('Grade averages: grade 6 63%, grade 7 50% and grade 8 100%')), r.findings.join('\n'));
+
+    // Students needing attention, with the learning outcomes each should work on
+    const g7 = r.sections[1];
+    const math7 = g7.attention.subjects.find(x => x.name === 'Math');
+    assert.deepEqual(math7.students.map(x => [x.roll, x.band, x.focus]), [['2', 'd', ['Decimals', 'Angles']]]);
+    assert.deepEqual(g7.attention.overall.map(x => [x.roll, x.subjects]), [['2', ['Math', 'English']]]);
+    const g6 = r.sections[0];
+    assert.deepEqual(g6.attention.subjects.find(x => x.name === 'Math').students.map(x => [x.roll, x.focus]), [['2', ['Fractions']]]);
+    assert.equal(g6.attention.subjects.find(x => x.name === 'English').students.length, 0, 'English 50% is a B');
+    // Learning outcomes: the two Fractions questions count as one outcome
+    assert.deepEqual(g6.subjects.find(x => x.name === 'Math').outcomes.map(o => [o.name, o.questions]), [['Fractions', ['M1', 'M2']]]);
+    assert.deepEqual(g7.subjects.find(x => x.name === 'Math').aod.map(o => o.name).length, 1);
+
+    // The answer sheet template has a sheet per grade, each with that grade's questions
+    const sheet = await download(tokens.admin, `/api/answer-keys/${keyId}/template`);
+    assert.equal(sheet.status, 200);
+    const sheetBook = xlsx.read(sheet.buffer);
+    assert.deepEqual(sheetBook.SheetNames, ['Grade 6', 'Grade 7', 'Grade 8', 'How to fill']);
+    const header = xlsx.utils.sheet_to_json(sheetBook.Sheets['Grade 7'], { header: 1 });
+    assert.deepEqual(header[0], ['ROLL NO', 'NAME', 'CLASS', 'M1', 'M2', 'E1', 'E2']);
+    assert.ok(!(header[1] || []).some(v => String(v ?? '').trim()), 'students start on row 2');
+
+    // The report and its guide render
+    const id = up.json.upload_id;
+    await generatePDF(id, path.join(os.tmpdir(), `grades-${id}.pdf`), require('../auth').issueRenderToken(id));
+    await generatePDF(id, path.join(os.tmpdir(), `grades-guide-${id}.pdf`), require('../auth').issueRenderToken(id), { guide: true });
+});
+
+test('one sheet per grade: "Grade 6", "Grade 7" and "Grade 8" sheets in the answer key and in the answer sheet', { timeout: 60000 }, async () => {
+    // Each grade's own paper on its own sheet, with no Grade column; grade 8 has a question more
+    const book = (sheets) => {
+        const wb = xlsx.utils.book_new();
+        for (const [name, rows] of Object.entries(sheets)) xlsx.utils.book_append_sheet(wb, Array.isArray(rows[0]) ? xlsx.utils.aoa_to_sheet(rows) : xlsx.utils.json_to_sheet(rows), name);
+        return xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    };
+    const q = (code, subject, outcome, correct) => ({ 'Question ID': code, Subject: subject, 'Learning outcome': outcome, 'Correct answer': correct });
+    const keySheets = {
+        'Grade 6': [q('M1', 'Math', 'Fractions', 'A'), q('E1', 'English', 'Verbs', 'B')],
+        'Grade 7': [q('M1', 'Math', 'Decimals', 'C'), q('E1', 'English', 'Idioms', 'D')],
+        'Grade 8': [q('M1', 'Math', 'Ratio', 'B'), q('M2', 'Math', 'Ratio', 'B'), q('E1', 'English', 'Tenses', 'A')],
+        'How to fill': [['Instructions are not read']]
+    };
+
+    // Two sheets for one grade, and a Grade column that disagrees with its sheet, are refused
+    const twice = await uploadKey(tokens.admin, book({ 'Grade 7': keySheets['Grade 7'], 'Class VII': keySheets['Grade 7'] }), { name: 'Twice', className: '' });
+    assert.equal(twice.status, 400);
+    assert.match(twice.json.details[0], /"Grade 7" and "Class VII" are both for grade 7/);
+    const clash = await uploadKey(tokens.admin, book({ 'Grade 6': [{ Grade: 7, ...keySheets['Grade 6'][0] }], 'Grade 7': keySheets['Grade 7'] }), { name: 'Clash', className: '' });
+    assert.equal(clash.status, 400);
+    assert.match(clash.json.details.join('\n'), /Row 2 \(Grade 6 sheet\): says grade 7, but it is on the Grade 6 sheet/);
+
+    const created = await uploadKey(tokens.admin, book(keySheets), { name: 'Sheets per grade', className: '' });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    assert.equal(created.json.answer_key.question_count, 7);
+    const keyId = created.json.answer_key.key_id;
+
+    // The downloaded answer sheet has the same sheets; grade 8 has its extra column
+    const template = xlsx.read((await download(tokens.admin, `/api/answer-keys/${keyId}/template`)).buffer);
+    assert.deepEqual(template.SheetNames, ['Grade 6', 'Grade 7', 'Grade 8', 'How to fill']);
+    assert.deepEqual(xlsx.utils.sheet_to_json(template.Sheets['Grade 8'], { header: 1 })[0], ['ROLL NO', 'NAME', 'CLASS', 'M1', 'M2', 'E1']);
+
+    const head = ['ROLL NO', 'NAME', 'CLASS', 'M1', 'E1'];
+    const skillRow = ['Skill', 'What each question tests. Leave this row as it is.', '', 'Math: x', 'English: y'];
+    // A student on the wrong grade's sheet, and a sheet missing a column of its grade, are refused
+    const wrongSheet = await uploadFile(tokens.admin, book({
+        'Grade 6': [head, skillRow, [1, 'Asha', '7-A', 'A', 'B']],
+        'Grade 8': [head, skillRow, [1, 'Ravi', '', 'B', 'A']]
+    }), { keyId });
+    assert.equal(wrongSheet.status, 400);
+    assert.match(wrongSheet.json.details[0], /The Grade 8 sheet has no column for M2/);
+    const wrongClass = await uploadFile(tokens.admin, book({ 'Grade 6': [head, skillRow, [1, 'Asha', '7-A', 'A', 'B']] }), { keyId });
+    assert.equal(wrongClass.status, 400);
+    assert.match(wrongClass.json.details.join('\n'), /Row 3: student 1 has class 7-A, which is grade 7\. Move them to the Grade 7 sheet/);
+
+    // The same roll number on two grade sheets is two different students; CLASS can be left empty
+    const up = await uploadFile(tokens.admin, book({
+        'Grade 6': [head, skillRow, [1, 'Asha', '6-A', 'A', 'B'], [2, 'Bala', '', 'B', 'B']],
+        'Grade 7': [head, skillRow, [1, 'Chitra', '', 'C', 'D']],
+        'Grade 8': [[...head.slice(0, 4), 'M2', 'E1'], ['Skill', '', '', 'Math: Ratio', 'Math: Ratio', 'English: Tenses'], [1, 'Dev', 'VIII', 'B', 'C', 'A']],
+        'How to fill': [['Instructions are not read']]
+    }), { keyId });
+    assert.equal(up.status, 200, JSON.stringify(up.json));
+    const r = (await call('GET', `/api/report-data/${up.json.upload_id}`, { token: tokens.admin })).json.report;
+    assert.deepEqual(r.sections.map(x => x.grade), ['6', '7', '8']);
+    assert.deepEqual(r.sections.map(x => x.overall.mean), [75, 100, 66.7]);
+    // An empty CLASS becomes the grade of the sheet; a written section is kept
+    const students = (await call('GET', `/api/upload/${up.json.upload_id}`, { token: tokens.admin })).json.students;
+    assert.deepEqual(students.map(s => s.class).sort(), ['6', '6-A', '7', 'VIII']);
+});
+
+test('FDR / OMR answer sheets: subject titles on row 1, Student Id and PaperCode, more than one option marked', async () => {
+    const key = (await uploadKey(tokens.admin, excel([
+        { 'Question ID': '1', Subject: 'English', 'Correct answer': 'A' },
+        { 'Question ID': '2', Subject: 'English', 'Correct answer': 'B' },
+        { 'Question ID': '3', Subject: 'Mathematics', 'Correct answer': 'C' },
+        { 'Question ID': '4', Subject: 'Mathematics', 'Correct answer': 'D' }
+    ]), { name: 'Sodhana style' })).json.answer_key;
+    // As exported by the OMR scanner: subject names above the question numbers
+    const wb = xlsx.utils.book_new();
+    xlsx.utils.book_append_sheet(wb, xlsx.utils.aoa_to_sheet([
+        ['', '', 'English', '', 'Mathematics', ''],
+        ['Student Id', 'PaperCode', 1, 2, 3, 4],
+        [5695420001, 2, 'A', 'B', 'C', 'D'],
+        [5695420002, 2, 'A', 'BD', 'C', 'A'],
+        [5695420003, 2, '', 'B', 'A,C', 'D']
+    ]), 'Grade 7');
+    const up = await uploadFile(tokens.admin, xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' }), { keyId: key.key_id });
+    assert.equal(up.status, 200, up.text);
+    assert.equal(up.json.total_students, 3);
+    assert.ok(up.json.warnings.some(w => /2 answers have more than one option marked \(rows 4, 5\)\. They are counted as wrong/.test(w)), up.json.warnings.join('\n'));
+
+    const detail = await call('GET', `/api/upload/${up.json.upload_id}`, { token: tokens.admin });
+    const byRoll = Object.fromEntries(detail.json.students.map(s => [s.roll_number, s]));
+    assert.deepEqual(Object.keys(byRoll).sort(), ['5695420001', '5695420002', '5695420003']);
+    const data = (roll) => typeof byRoll[roll].response_data === 'string' ? JSON.parse(byRoll[roll].response_data) : byRoll[roll].response_data;
+    assert.equal(data('5695420001')['% Score'], 100);
+    assert.equal(data('5695420002')['English %'], 50, 'BD is wrong');
+    assert.equal(data('5695420003')['Mathematics %'], 50, 'A,C is wrong');
+    assert.equal(data('5695420001').PaperCode, undefined, 'the paper code is not a score');
 });
 
 test('server errors do not leak internals', async () => {

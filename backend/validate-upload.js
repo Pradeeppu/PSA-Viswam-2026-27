@@ -12,13 +12,15 @@ const normalize = (key) => String(key).trim().toLowerCase().replace(/[\s_.\-]+/g
 const COLUMN_ALIASES = {
     name: ['student name', 'name', 'student', 'name of the student', 'student full name'],
     class: ['class', 'grade', 'std', 'standard', 'class section', 'class/section'],
-    roll: ['roll number', 'roll no', 'roll', 'rollno', 'roll num'],
+    // "Student Id" is what FDR / OMR answer sheets use (e.g. 5695420001)
+    roll: ['roll number', 'roll no', 'roll', 'rollno', 'roll num', 'student id', 'studentid'],
     school: ['school id', 'school code', 'schoolid']
 };
 
 // Other non-score columns that must never be averaged as subjects
-const OTHER_NON_SUBJECT = ['s no', 'sl no', 'sno', 'serial no', 'serial number', 'id', 'student id',
-    'admission no', 'admission number', 'section', 'gender', 'dob', 'date of birth', 'remarks'];
+const OTHER_NON_SUBJECT = ['s no', 'sl no', 'sno', 'serial no', 'serial number', 'id',
+    'admission no', 'admission number', 'section', 'gender', 'dob', 'date of birth', 'remarks',
+    'paper code', 'papercode', 'paper', 'set', 'booklet', 'booklet code'];
 
 const NON_SUBJECT = new Set([...Object.values(COLUMN_ALIASES).flat(), ...OTHER_NON_SUBJECT]);
 
@@ -26,9 +28,14 @@ const NON_SUBJECT = new Set([...Object.values(COLUMN_ALIASES).flat(), ...OTHER_N
 const METADATA_MARKERS = new Set(['question id', 'skill', 'skills']);
 const isMetadataRow = (row, rollKey) => rollKey && METADATA_MARKERS.has(String(row[rollKey] ?? '').trim().toLowerCase());
 
+// The first spelling in the alias list wins, so a sheet with both "Roll No" and "Student Id"
+// uses Roll No
 function findColumn(headers, kind) {
-    const wanted = COLUMN_ALIASES[kind];
-    return headers.find(h => wanted.includes(normalize(h))) || null;
+    for (const alias of COLUMN_ALIASES[kind]) {
+        const found = headers.find(h => normalize(h) === alias);
+        if (found) return found;
+    }
+    return null;
 }
 
 const isBlank = (v) => v === undefined || v === null || String(v).trim() === '';
@@ -41,6 +48,13 @@ const isNumeric = (v) => !isBlank(v) && !isNaN(Number(String(v).trim()));
 function subjectColumns(rows) {
     const headers = [...new Set(rows.flatMap(r => Object.keys(r)))];
     return headers.filter(h => !NON_SUBJECT.has(normalize(h)) && rows.some(r => isNumeric(r[h])));
+}
+
+// The Excel row number for messages (the header is row 1), with the sheet when the file has
+// one sheet per grade: "12 (Grade 6 sheet)"
+function rowLabel(row, i) {
+    const n = (row.__rowNum__ ?? i + 1) + 1;
+    return row.__sheet__ ? `${n} (${row.__sheet__} sheet)` : n;
 }
 
 /**
@@ -65,9 +79,18 @@ function validateRows(rawRows, schoolId, { checkScores = true } = {}) {
     // Skip the Question ID row, and rows where every cell is empty (e.g. template rows
     // below the last student whose formulas give "").
     const rows = rawRows
-        .map((row, i) => ({ row, excelRow: (row.__rowNum__ ?? i + 1) + 1 }))
+        .map((row, i) => ({ row, excelRow: rowLabel(row, i) }))
         .filter(({ row }) => !isMetadataRow(row, cols.roll))
         .filter(({ row }) => !Object.values(row).every(isBlank));
+
+    // A file with one sheet per grade: students on the "Grade 6" sheet are in grade 6, so an
+    // empty CLASS is filled in with the grade (a section, like 6-A, is kept as written)
+    if (rows.some(({ row }) => row.__grade__)) {
+        cols.class = cols.class || 'CLASS';
+        for (const { row } of rows) {
+            if (row.__grade__ && isBlank(row[cols.class])) row[cols.class] = row.__grade__;
+        }
+    }
 
     if (rows.length === 0) {
         return { errors: ['The file has no student rows.'], warnings, students: [], rows, cols };
@@ -149,4 +172,4 @@ function identityColumns(rows) {
     return headers.filter(h => identity.has(normalize(h)));
 }
 
-module.exports = { validateRows, subjectColumns, identityColumns, normalize, isBlank, capErrors, NON_SUBJECT };
+module.exports = { NAME_OR_ROLL: new Set([...COLUMN_ALIASES.name, ...COLUMN_ALIASES.roll]), validateRows, rowLabel, subjectColumns, identityColumns, normalize, isBlank, capErrors, NON_SUBJECT };

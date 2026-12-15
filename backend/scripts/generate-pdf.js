@@ -42,8 +42,9 @@ async function closeBrowser() {
  * @param {number|string} uploadId
  * @param {string} outputPath
  * @param {string} renderToken short-lived token allowing this page to read only this upload's data
+ * @param {{ guide?: boolean }} [options] guide: make "How to read your report card" instead of the report
  */
-async function generatePDF(uploadId, outputPath, renderToken) {
+async function generatePDF(uploadId, outputPath, renderToken, { guide = false } = {}) {
     if (!renderToken) throw new Error('generatePDF needs a render token');
 
     const browser = await getBrowser();
@@ -68,7 +69,7 @@ async function generatePDF(uploadId, outputPath, renderToken) {
         await page.setExtraHTTPHeaders({ Authorization: `Bearer ${renderToken}` });
         await page.setViewport({ width: 703, height: 1000, deviceScaleFactor: 2 }); // A4 less the page margins, at 96dpi
 
-        const reportUrl = `${base}/report-template/report.html?id=${encodeURIComponent(uploadId)}`;
+        const reportUrl = `${base}/report-template/report.html?id=${encodeURIComponent(uploadId)}${guide ? '&view=guide' : ''}`;
         await page.goto(reportUrl, { waitUntil: 'networkidle0', timeout: 60000 });
 
         // report.js sets data-ready="true" (or "error") on <body> when it has finished
@@ -89,7 +90,7 @@ async function generatePDF(uploadId, outputPath, renderToken) {
             displayHeaderFooter: true,
             headerTemplate: '<span></span>',
             footerTemplate: `<div style="width:100%;padding:0 12mm;font-family:'Segoe UI',Arial,sans-serif;font-size:7.5px;color:#5B6B65;display:flex;justify-content:space-between;">
-                <span>NorthSouth Foundation · School report card</span>
+                <span>NorthSouth Foundation · ${guide ? 'How to read your report card' : 'School report card'}</span>
                 <span>Page <span class="pageNumber"></span> of <span class="totalPages"></span></span>
             </div>`
         });

@@ -18,10 +18,15 @@
             --line: #DCE5E0;
             --ink: #1F2A26;
             --muted: #5B6B65;
-            --band-beginning: #CFE3DA;
-            --band-developing: #8DBBA8;
-            --band-proficient: #4E937B;
-            --band-advanced: #245A4A;
+            /* Grades: one green, light (D) to dark (O) */
+            --grade-d: #DCEBE3;
+            --grade-c: #C3DDD0;
+            --grade-c_plus: #A6CBBA;
+            --grade-b: #88B9A3;
+            --grade-b_plus: #6AA48D;
+            --grade-a: #4E8F77;
+            --grade-a_plus: #357861;
+            --grade-o: #1F5747;
             --focus-ink: #7A4D00;
             --focus-bg: #FBEBCF;
         }
@@ -91,7 +96,7 @@
             padding: 10px 12px 11px;
         }
         .tile-label { font-size: 8.5pt; color: var(--muted); }
-        .tile-value { font-size: 22pt; font-weight: 600; line-height: 1.1; margin-top: 2px; color: var(--ink); }
+        .tile-value { font-size: 20pt; font-weight: 600; line-height: 1.1; margin-top: 2px; color: var(--ink); }
         .tile-note { font-size: 8.5pt; color: var(--muted); margin-top: 3px; }
         .tile.hero .tile-value { font-size: 28pt; color: var(--green-deep); }
 
@@ -109,27 +114,37 @@
             background: var(--green);
         }
 
-        /* ---------- Band bar (one whole split into parts) ---------- */
-        .band-bar { display: flex; gap: 2px; height: 28px; margin-top: 6px; }
-        .band-part {
-            border-radius: 4px;
-            display: flex;
-            align-items: center;
-            padding-left: 8px;
-            font-size: 9pt;
-            font-weight: 600;
-            white-space: nowrap;
-            overflow: visible;
+        /* ---------- Grades (column per grade) ---------- */
+        .grade-chart { display: grid; grid-template-columns: repeat(8, 1fr); gap: 8px; margin-top: 4px; }
+        .grade-col { display: flex; flex-direction: column; align-items: center; text-align: center; }
+        .grade-count { font-size: 11pt; font-weight: 700; line-height: 1.2; }
+        .grade-plot { height: 64px; width: 100%; display: flex; align-items: flex-end; justify-content: center; border-bottom: 1px solid var(--line); }
+        .grade-bar { width: 70%; border-radius: 4px 4px 0 0; }
+        .grade-letter { font-weight: 700; font-size: 10.5pt; margin-top: 4px; }
+        .grade-range { font-size: 7.5pt; color: var(--muted); }
+        .grade-name { font-size: 7.5pt; color: var(--muted); line-height: 1.15; }
+        .grade-d { background: var(--grade-d); }
+        .grade-c { background: var(--grade-c); }
+        .grade-c_plus { background: var(--grade-c_plus); }
+        .grade-b { background: var(--grade-b); }
+        .grade-b_plus { background: var(--grade-b_plus); }
+        .grade-a { background: var(--grade-a); }
+        .grade-a_plus { background: var(--grade-a_plus); }
+        .grade-o { background: var(--grade-o); }
+        .grade-chip {
+            display: inline-block;
+            min-width: 22px;
+            text-align: center;
+            font-size: 8pt;
+            font-weight: 700;
+            border-radius: 3px;
+            padding: 0 4px;
+            color: var(--ink);
         }
-        .band-part.light { color: var(--ink); }
-        .band-part.dark { color: #fff; }
+        .grade-chip.grade-b_plus, .grade-chip.grade-a, .grade-chip.grade-a_plus, .grade-chip.grade-o { color: #fff; }
+        .sub-grade { display: inline-block; min-width: 20px; margin-left: 4px; text-align: left; font-size: 7.5pt; font-weight: 600; color: var(--muted); }
         .legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 8px; font-size: 9pt; }
         .legend-item { display: flex; align-items: center; gap: 6px; }
-        .swatch { width: 10px; height: 10px; border-radius: 2px; flex: none; }
-        .band-beginning { background: var(--band-beginning); }
-        .band-developing { background: var(--band-developing); }
-        .band-proficient { background: var(--band-proficient); }
-        .band-advanced { background: var(--band-advanced); }
 
         /* ---------- Meter bars ---------- */
         .meter { position: relative; height: 12px; background: var(--track); border-radius: 0 4px 4px 0; }
@@ -155,13 +170,14 @@
         .subject-rows { display: grid; gap: 10px; margin-top: 8px; }
         .subject-row {
             display: grid;
-            grid-template-columns: 130px 1fr 52px;
+            grid-template-columns: 130px 1fr 60px;
             column-gap: 14px;
             align-items: center;
         }
         .subject-name { font-weight: 700; }
         .subject-name small { display: block; font-weight: 400; color: var(--muted); font-size: 8.5pt; }
-        .subject-value { font-size: 15pt; font-weight: 600; text-align: right; }
+        .subject-value { font-size: 15pt; font-weight: 600; text-align: right; line-height: 1.1; }
+        .subject-value small { display: block; font-size: 8pt; font-weight: 600; color: var(--muted); }
         .subject-notes {
             grid-column: 2 / 4;
             display: flex;
@@ -173,7 +189,7 @@
         .subject-notes b { color: var(--ink); font-weight: 600; }
         .axis {
             display: grid;
-            grid-template-columns: 130px 1fr 52px;
+            grid-template-columns: 130px 1fr 60px;
             column-gap: 14px;
             font-size: 7.5pt;
             color: var(--muted);
@@ -239,15 +255,38 @@
         .subject-block h3 { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px; }
         .subject-block h3 span { font-size: 9pt; font-weight: 400; color: var(--muted); }
 
-        .note-box {
-            background: var(--wash);
-            border-left: 3px solid var(--green);
-            padding: 10px 14px;
-            font-size: 9pt;
-            border-radius: 0 6px 6px 0;
-        }
-        .note-box ul { margin: 6px 0 0; padding-left: 16px; }
-        .note-box li { margin-top: 3px; }
+        /* ---------- Focus areas (learning outcomes per subject) ---------- */
+        .focus-grid { display: grid; gap: 12px; margin-top: 4px; }
+        .focus-card { border: 1px solid var(--line); border-top: 3px solid var(--green); border-radius: 6px; padding: 10px 12px; }
+        .focus-card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+        .focus-card-head .muted { font-size: 8.5pt; white-space: nowrap; }
+        .focus-label { margin-top: 10px; font-size: 7.5pt; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
+        .focus-label.aod { color: var(--focus-ink); }
+        .focus-label.achieved { color: var(--green-deep); }
+        .lo-list { list-style: none; padding: 0; margin: 4px 0 0; display: grid; gap: 7px; }
+        .lo-head { display: flex; gap: 8px; align-items: baseline; }
+        .lo-name { flex: 1; font-size: 9pt; line-height: 1.25; }
+        .lo-value { font-weight: 700; font-size: 9pt; }
+        .lo-item .meter { margin-top: 3px; }
+        .attention-table .focus-topics { font-size: 8.5pt; }
+        .grade-head { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 3px solid var(--green); padding-bottom: 6px; }
+        .grade-head h2 { font-size: 18pt; margin: 0; }
+
+        /* ---------- Guide: "How to read your report card" ---------- */
+        .guide-lead { margin-top: 14px; font-size: 10.5pt; }
+        .guide-section { margin-top: 18px; }
+        .guide-section h2 { padding-bottom: 4px; border-bottom: 1px solid var(--line); margin-bottom: 8px; }
+        .guide-text { margin-top: 6px; }
+        .guide-table td { vertical-align: top; }
+        .guide-where { width: 54px; color: var(--muted); font-size: 9pt; white-space: nowrap; }
+        .grade-table { width: auto; min-width: 60%; margin-top: 8px; }
+        .grade-table td, .grade-table th { padding: 4px 14px 4px 6px; }
+        .num-left { font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .terms { margin: 0; display: grid; grid-template-columns: 150px 1fr; column-gap: 16px; }
+        .terms dt { font-weight: 700; padding: 6px 0; border-bottom: 1px solid var(--line); }
+        .terms dd { margin: 0; padding: 6px 0; border-bottom: 1px solid var(--line); }
+        .guide-steps { margin: 0; padding-left: 20px; }
+        .guide-steps li { margin-top: 4px; }
 
         .sign-off { margin-top: 18px; font-size: 8.5pt; color: var(--muted); }
 

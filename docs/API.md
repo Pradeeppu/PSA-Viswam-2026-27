@@ -48,6 +48,12 @@ Downloads a report PDF. You need one of:
 - a session token for an admin, or for that upload's school once the upload is approved, or
 - `?token=…`: the signed link sent to the principal, valid for that one PDF for 7 days (`DOWNLOAD_LINK_TTL`).
 
+### `GET /generated-reports/guide_<id>.pdf`
+Downloads the guide "How to read your report card" for an upload, with the same access rules as the
+report. The guide holds every explanation (average, median, SD, grades, guessing level), so the report
+card itself shows only results. It is made with the report (on preview and on approval) and emailed to
+the principal as a second attachment. For a report made before guides existed, it is made on first download.
+
 ---
 
 ## Logged in (admin or school)
@@ -73,12 +79,13 @@ Uploads, newest first; school accounts get only their own approved (`APPROVED`/`
 Times are UTC ISO strings (`2026-12-14T06:30:00Z`).
 
 ### `GET /api/upload/:id`
-`{ "success": true, "upload": {…}, "students": [{ "student_name", "class", "roll_number", "response_data" }] }`
+`{ "success": true, "upload": {…}, "students": [{ "student_name", "class", "roll_number", "response_data" }] }`.
+For admins, an answer-key upload also has `data_checks` (as in `POST /api/upload`).
 
 ### `GET /api/report-data/:id`
 The numbers the report card is built from, worked out by `backend/report-stats.js`: `{ "success": true, "report": {…} }`.
 The `report` holds `school`, `test`, `participation` (`listed`, `assessed`, `absent`), `overall` (`mean`, `median`,
-`highest`, `band`, and the count per band), `subjects` (average, median, NSF average, best and weakest question),
+`sd`, `highest`, `band` (the grade key, e.g. `b_plus`), and the count per grade in `bands`, each with `grade`, `name`, `range`, `min`), `subjects` (average, median, `sd`, grade, NSF average, best and weakest question),
 `questions` (% correct, % blank, the most chosen wrong answer, `strength`/`focus` tag, `misunderstood`), `strengths`,
 `focus`, `classes`, `benchmark` (null unless at least 3 schools' results for the test are approved), `findings`
 (sentences for the first page) and `students` (sorted by class and roll number; absent students have `absent: true`
@@ -106,8 +113,11 @@ correct answers.
 
 The file is checked row by row (see the README for the rules). On success:
 ```json
-{ "success": true, "message": "Uploaded 40 students for Green Valley High School", "upload_id": 12, "total_students": 40, "status": "PENDING", "warnings": [] }
+{ "success": true, "message": "Uploaded 40 students for Green Valley High School", "upload_id": 12, "total_students": 40, "status": "PENDING", "warnings": [], "data_checks": [] }
 ```
+`data_checks` (answer-key uploads): signs that the data rather than the students explains the scores, each
+`{ "code", "level": "warning" | "info", "title", "detail", "items"? }`. Codes: `shifted`, `majority_wrong`, `guessing`,
+`blanks`, `duplicates`, `one_letter`, `below_chance` (see `backend/data-checks.js` and docs/LOW-SCORES.md).
 On problems, **400**:
 ```json
 {
@@ -183,6 +193,9 @@ Deletes a key. **409** if uploads were marked with it.
 { "upload_id": 12, "status": "APPROVED", "notes": "optional, max 500 characters" }
 ```
 - Only **PENDING** uploads can be approved or rejected; anything else gives **409**.
+- An answer-key upload whose data checks include a **warning** is not approved unless the body has
+  `"accept_data_warnings": true`: otherwise **409** `{ "error", "code": "DATA_WARNINGS", "details": [warning titles] }`.
+  When accepted, "Approved despite data warnings: …" is added to the upload's notes.
 - **REJECTED**: `notes` is the reason, kept with the upload.
 - **APPROVED**: the PDF is generated first; if that fails, the upload stays PENDING. Then the PDF is emailed to the
   principal, and once the email has gone the upload becomes **COMPLETED**:

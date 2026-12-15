@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
-import api, { downloadReport, errorMessage } from '../lib/api';
+import api, { downloadReport, downloadGuide, errorMessage } from '../lib/api';
 import Alert from './Alert';
+import DataChecks from './DataChecks';
 import { InboxIcon, DownloadIcon, TrashIcon, RetryIcon, ChevronIcon, EyeIcon } from './Icons';
 import useCountUp from '../lib/useCountUp';
 
@@ -52,6 +53,7 @@ function AdminPanel() {
     const [loading, setLoading] = useState(true);
     const [selectedUpload, setSelectedUpload] = useState(null);
     const [students, setStudents] = useState([]);
+    const [checks, setChecks] = useState([]);
     const [processing, setProcessing] = useState(false);
     // Upload currently being approved / emailed, to show progress on its row
     const [busyId, setBusyId] = useState(null);
@@ -82,6 +84,7 @@ function AdminPanel() {
             const response = await api.get(`/upload/${uploadId}`);
             setSelectedUpload(response.data.upload);
             setStudents(response.data.students || []);
+            setChecks(response.data.data_checks || []);
         } catch (error) {
             console.error('Error fetching upload details:', error);
             setMessage({ type: 'error', text: 'Failed to load upload details' });
@@ -91,6 +94,7 @@ function AdminPanel() {
     const closeDetails = () => {
         setSelectedUpload(null);
         setStudents([]);
+        setChecks([]);
     };
 
     // The details panel closes with Escape, and puts focus on its Close button when it opens
@@ -120,7 +124,20 @@ function AdminPanel() {
 
         try {
             // The server records the logged-in admin as the reviewer
-            const { data } = await api.post(`/approve-upload`, { upload_id: uploadId, status, notes });
+            let data;
+            try {
+                ({ data } = await api.post(`/approve-upload`, { upload_id: uploadId, status, notes }));
+            } catch (error) {
+                // Data warnings: approve only if the admin confirms the data is right
+                const body = error.response?.data;
+                if (body?.code !== 'DATA_WARNINGS') throw error;
+                const list = (body.details || []).map(d => `- ${d}`).join('\n');
+                if (!confirm(`Upload #${uploadId} has data warnings:\n${list}\n\nOpen the upload to read them. Approve anyway, because you have checked that the data is right?`)) {
+                    viewUploadDetails(uploadId);
+                    return;
+                }
+                ({ data } = await api.post(`/approve-upload`, { upload_id: uploadId, status, notes, accept_data_warnings: true }));
+            }
 
             if (status === 'REJECTED') {
                 setMessage({ type: 'success', text: `Upload #${uploadId} rejected. Upload a corrected file for the school when it is ready.` });
@@ -211,6 +228,14 @@ function AdminPanel() {
             await downloadReport(uploadId);
         } catch (error) {
             setMessage({ type: 'error', text: `Could not download the report for upload #${uploadId}.` });
+        }
+    };
+
+    const handleGuide = async (uploadId) => {
+        try {
+            await downloadGuide(uploadId);
+        } catch (error) {
+            setMessage({ type: 'error', text: `Could not download the guide for upload #${uploadId}. Preview or approve the report card first.` });
         }
     };
 
@@ -332,6 +357,11 @@ function AdminPanel() {
             {['APPROVED', 'COMPLETED'].includes(upload.status) && (
                 <button className={`btn btn-secondary ${small}`} onClick={() => handleDownload(upload.upload_id)} title="Download the report PDF">
                     <DownloadIcon className="btn-icon" /> PDF
+                </button>
+            )}
+            {inPanel && (
+                <button className={`btn btn-secondary ${small}`} onClick={() => handleGuide(upload.upload_id)} title='Download the guide "How to read your report card" that is emailed with the report'>
+                    <DownloadIcon className="btn-icon" /> How-to-read guide
                 </button>
             )}
             {!inPanel && (
@@ -519,6 +549,8 @@ function AdminPanel() {
                                 <div><dt>District</dt><dd>{selectedUpload.district || '—'}</dd></div>
                                 <div><dt>Principal email</dt><dd className="break">{selectedUpload.principal_email}</dd></div>
                             </dl>
+                            {/* Only matters while the upload can still be approved */}
+                            {selectedUpload.status === 'PENDING' && <DataChecks checks={checks} />}
                             {selectedUpload.email_error && selectedUpload.email_status !== 'SENT' && (
                                 <div className="alert alert-warning small">Last email attempt: {selectedUpload.email_error}</div>
                             )}

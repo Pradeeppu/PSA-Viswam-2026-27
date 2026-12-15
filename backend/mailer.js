@@ -1,6 +1,7 @@
 // Sends the app's two emails through Gmail (or any SMTP server) with Nodemailer:
 //   1. "New upload" to the NSF admin when a school uploads a file
-//   2. The PDF report to the principal when an upload is approved
+//   2. The report card to the principal when an upload is approved, with the guide
+//      "How to read your report card" as a second PDF
 // Every send returns { status: 'SENT' | 'FAILED' | 'SKIPPED', error }.
 const nodemailer = require('nodemailer');
 
@@ -79,7 +80,7 @@ const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, c => (
 ));
 
 // Plain table-based layout: email programs ignore most CSS
-function layout(title, bodyHtml) {
+function layout(title, bodyHtml, footer = 'This email was sent automatically by the NSF School Reports system.') {
     return `<!DOCTYPE html>
 <html><body style="margin:0;padding:24px;background:#F3F8F5;font-family:Arial,Helvetica,sans-serif;color:#1f2a26;">
 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #dfe7e3;border-top:4px solid ${GREEN};">
@@ -88,7 +89,7 @@ function layout(title, bodyHtml) {
 <h1 style="margin:6px 0 0;font-size:20px;color:#1f2a26;">${escapeHtml(title)}</h1>
 </td></tr>
 <tr><td style="padding:8px 28px 24px;font-size:15px;line-height:1.55;">${bodyHtml}</td></tr>
-<tr><td style="padding:14px 28px;background:#F3F8F5;font-size:12px;color:#5b6b65;">This email was sent automatically by the NSF School Reports system.</td></tr>
+<tr><td style="padding:14px 28px;background:#F3F8F5;font-size:12px;color:#5b6b65;">${escapeHtml(footer)}</td></tr>
 </table>
 </body></html>`;
 }
@@ -105,27 +106,40 @@ const isLocalAddress = (url) => /^https?:\/\/(localhost|127\.|\[::1\])/i.test(ur
 
 // ---------- The emails ----------
 
-function reportEmail({ to, uploadId, schoolName, testName, totalStudents, pdfPath, pdfName, downloadUrl }) {
+// A greeting only: every number is in the attached report card, and the attached guide
+// explains how to read it, so the email does not repeat either
+function reportEmail({ to, schoolName, testName, pdfPath, pdfName, guidePath, guideName, downloadUrl }) {
     if (!to) return Promise.resolve({ status: 'FAILED', error: 'This school has no principal email address' });
-    const subject = `School report card${testName ? `: ${testName}` : ''} - ${schoolName}`;
+    const subject = `Your school report card${testName ? `: ${testName}` : ''} - ${schoolName}`;
+    const testPhrase = testName ? `the ${testName} assessment` : 'the NSF assessment';
     // A link only helps when the server can be reached from outside this computer
     const link = downloadUrl && !isLocalAddress(downloadUrl) ? downloadUrl : null;
+    const attachments = [{ filename: pdfName, path: pdfPath, contentType: 'application/pdf' }];
+    if (guidePath) attachments.push({ filename: guideName || 'How_to_read_your_report_card.pdf', path: guidePath, contentType: 'application/pdf' });
+    const item = (name, text) => `<tr><td style="padding:10px 0;border-bottom:1px solid #e6ece9;vertical-align:top;width:34px;"><div style="width:22px;height:22px;border-radius:4px;background:#E7F0EC;color:${GREEN};font-weight:bold;font-size:12px;text-align:center;line-height:22px;">PDF</div></td><td style="padding:10px 0;border-bottom:1px solid #e6ece9;"><strong>${escapeHtml(name)}</strong><br><span style="color:#5b6b65;">${escapeHtml(text)}</span></td></tr>`;
+
     const html = layout('Your school report card is ready', `
 <p>Dear Principal,</p>
-<p>The report card for <strong>${escapeHtml(schoolName)}</strong> is attached to this email as a PDF. It shows how the students did in each subject, the skills they are strongest in, the skills to work on next, and every student's result.</p>
-${detailsTable([['Test', testName], ['Students', totalStudents], ['Report number', `#${uploadId}`]])}
-${link ? `<p>You can also download it here for the next 7 days:</p><p>${button(link, 'Download the report')}</p>` : ''}
-<p>Regards,<br>NSF School Reports</p>`);
-    const text = `Dear Principal,\n\nThe report card for ${schoolName} is attached to this email as a PDF. It shows how the students did in each subject, the skills they are strongest in, the skills to work on next, and every student's result.\n` +
-        (testName ? `Test: ${testName}\n` : '') + `Students: ${totalStudents}\n` +
-        (link ? `\nDownload link (7 days): ${link}\n` : '') + '\nRegards,\nNSF School Reports\n';
-    return send({
-        to,
-        subject,
-        html,
-        text,
-        attachments: [{ filename: pdfName, path: pdfPath, contentType: 'application/pdf' }]
-    });
+<p>Warm greetings from NorthSouth Foundation!</p>
+<p>Thank you, and your teachers, for taking part in ${escapeHtml(testPhrase)} and for supporting your students through it. We are happy to share the results of <strong>${escapeHtml(schoolName)}</strong> with you.</p>
+<p style="margin-bottom:4px;">Two documents are attached to this email:</p>
+<table role="presentation" cellspacing="0" cellpadding="0" style="width:100%;border-collapse:collapse;margin:0 0 18px;">
+${item('School report card', 'Your school\'s results: how the students did in each subject, their strengths, the topics to focus on next, and every student\'s result.')}
+${guidePath ? item('How to read your report card', 'A short guide that explains each part of the report card.') : ''}
+</table>
+${link ? `<p>You can also download the report card here for the next 7 days:</p><p>${button(link, 'Download the report card')}</p>` : ''}
+<p>We hope it helps you and your teachers plan the next steps for your students. If you have any questions, simply reply to this email.</p>
+<p>With warm regards,<br><strong>NorthSouth Foundation</strong><br>School Reports team</p>`, 'NorthSouth Foundation · School Reports');
+
+    const text = `Dear Principal,\n\nWarm greetings from NorthSouth Foundation!\n\n` +
+        `Thank you, and your teachers, for taking part in ${testPhrase} and for supporting your students through it. We are happy to share the results of ${schoolName} with you.\n\n` +
+        'Two documents are attached to this email:\n' +
+        "- School report card: your school's results: how the students did in each subject, their strengths, the topics to focus on next, and every student's result.\n" +
+        (guidePath ? '- How to read your report card: a short guide that explains each part of the report card.\n' : '') +
+        (link ? `\nYou can also download the report card here for the next 7 days: ${link}\n` : '') +
+        '\nWe hope it helps you and your teachers plan the next steps for your students. If you have any questions, simply reply to this email.\n\n' +
+        'With warm regards,\nNorthSouth Foundation\nSchool Reports team\n';
+    return send({ to, subject, html, text, attachments });
 }
 
 function testEmail(to) {

@@ -118,7 +118,7 @@ function AnswerKeys() {
             <div className="card">
                 <div className="card-header">
                     <h2 className="card-title">Add a test</h2>
-                    <p>Fill in the answer key template (question ID, subject, skill, correct option and marks), then upload it here.</p>
+                    <p>Fill in the answer key template (question ID, subject, learning outcome, correct option and marks), then upload it here. Each grade has its own sheet (Grade 6, Grade 7, Grade 8), so one key holds the papers of all three.</p>
                 </div>
 
                 <Alert message={message} />
@@ -131,7 +131,7 @@ function AnswerKeys() {
                                 placeholder="e.g. Grade 7 baseline 2026" maxLength={100} required disabled={saving} />
                         </div>
                         <div className="form-group">
-                            <label htmlFor="key-class">Class (optional)</label>
+                            <label htmlFor="key-class">Grade (optional: leave empty when the key has a sheet per grade)</label>
                             <input id="key-class" type="text" value={className} onChange={(e) => setClassName(e.target.value)}
                                 placeholder="e.g. 7" maxLength={30} disabled={saving} />
                         </div>
@@ -191,7 +191,7 @@ function AnswerKeys() {
                             <thead>
                                 <tr>
                                     <th>Test</th>
-                                    <th>Class</th>
+                                    <th>Grades</th>
                                     <th>Questions</th>
                                     <th>Subjects</th>
                                     <th>Added</th>
@@ -204,7 +204,7 @@ function AnswerKeys() {
                                     <Fragment key={k.key_id}>
                                         <tr style={{ '--i': i }}>
                                             <td><strong>{k.name}</strong></td>
-                                            <td>{k.class_name || <span className="muted">—</span>}</td>
+                                            <td>{k.grades && k.grades.length ? k.grades.join(', ') : (k.class_name || <span className="muted">—</span>)}</td>
                                             <td>{k.question_count}</td>
                                             <td>{k.subjects.map(s => <span className="chip" key={s}>{s}</span>)}</td>
                                             <td className="small">
@@ -237,11 +237,12 @@ function AnswerKeys() {
                                                     <div className="table-container" style={{ animation: 'drop 240ms var(--ease) both' }}>
                                                         <table>
                                                             <thead>
-                                                                <tr><th>Question</th><th>Subject</th><th>Skill</th><th>Correct</th><th>Marks</th></tr>
+                                                                <tr>{k.questions.some(q => q.grade) && <th>Grade</th>}<th>Question</th><th>Subject</th><th>Learning outcome</th><th>Correct</th><th>Marks</th></tr>
                                                             </thead>
                                                             <tbody>
                                                                 {k.questions.map(q => (
-                                                                    <tr key={q.code}>
+                                                                    <tr key={`${q.grade || ''}-${q.code}`}>
+                                                                        {k.questions.some(x => x.grade) && <td>{q.grade}</td>}
                                                                         <td><strong>{q.code}</strong></td>
                                                                         <td>{q.subject}</td>
                                                                         <td className="small">{q.skill}</td>

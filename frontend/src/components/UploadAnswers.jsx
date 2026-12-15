@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import api, { downloadTemplate, errorMessage } from '../lib/api';
 import Alert from './Alert';
+import DataChecks from './DataChecks';
 import { DownloadIcon, InboxIcon, SheetIcon, UploadIcon } from './Icons';
 
 const isExcelName = (name) => /\.(xlsx|xls)$/i.test(name || '');
@@ -38,6 +39,7 @@ function UploadAnswers() {
     const [downloading, setDownloading] = useState(false);
     const [dragOver, setDragOver] = useState(false);
     const [message, setMessage] = useState(null);
+    const [checks, setChecks] = useState([]);
     const [schoolUploads, setSchoolUploads] = useState([]);
     const fileInput = useRef(null);
 
@@ -108,6 +110,7 @@ function UploadAnswers() {
         setUploading(true);
         setProgress(0);
         setMessage(null);
+        setChecks([]);
 
         const formData = new FormData();
         formData.append('file', file);
@@ -128,6 +131,7 @@ function UploadAnswers() {
                 </>,
                 details: warnings
             });
+            setChecks(data.data_checks || []);
             setFile(null);
             if (fileInput.current) fileInput.current.value = '';
             fetchSchoolUploads(school.school_id);
@@ -144,7 +148,7 @@ function UploadAnswers() {
                 <div>
                     <p className="eyebrow">NSF admin</p>
                     <h1>Upload student answers</h1>
-                    <p>Choose the school and the test, enter each student's chosen options in the answer sheet, and upload it. The answers are marked against the test's answer key.</p>
+                    <p>Choose the school and the test, enter each student's chosen options in the answer sheet (for a test of several grades, on the sheet of their grade), and upload it. The answers are marked against the test's answer key.</p>
                 </div>
             </div>
 
@@ -157,6 +161,7 @@ function UploadAnswers() {
                 </ol>
 
                 <Alert message={message} />
+                <DataChecks checks={checks} compact />
 
                 {tests && tests.length === 0 ? (
                     <div className="alert alert-info">
@@ -187,7 +192,7 @@ function UploadAnswers() {
                                     <option value="">{tests ? 'Choose the test' : 'Loading tests…'}</option>
                                     {(tests || []).map(t => (
                                         <option key={t.key_id} value={t.key_id}>
-                                            {t.name}{t.class_name ? ` (class ${t.class_name})` : ''}
+                                            {t.name}{t.grades && t.grades.length > 1 ? ` (grades ${t.grades.join(', ')})` : (t.grades && t.grades.length ? ` (grade ${t.grades[0]})` : (t.class_name ? ` (class ${t.class_name})` : ''))}
                                         </option>
                                     ))}
                                 </select>

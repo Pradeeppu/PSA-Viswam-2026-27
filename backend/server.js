@@ -13,12 +13,14 @@ const fs = require('fs');
 const { db, testConnection } = require('./db');
 const auth = require('./auth');
 const generatePDF = require('./scripts/generate-pdf');
-const { validateRows } = require('./validate-upload');
+const { validateRows, normalize, NAME_OR_ROLL } = require('./validate-upload');
 const { parseAnswerKey, markAnswerSheet, subjectsOf } = require('./answer-key');
+const { keyGrades, sheetGrade } = require('./grades');
 const templates = require('./templates');
 const mailer = require('./mailer');
 const { buildReport } = require('./report-stats');
 const { checkSchool, parseSchoolSheet, schoolsWorkbook } = require('./schools');
+const { dataChecks } = require('./data-checks');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -106,23 +108,67 @@ function looksLikeExcel(filePath) {
     }
 }
 
+// The row that holds the column names. Usually row 1, but OMR / FDR answer sheets put the
+// subject names above the question numbers ("English" over 1-15), so their headings are on
+// row 2: when row 1 has no student column and a row just below it does, that row is used.
+function headerRowIndex(worksheet) {
+    const top = xlsx.utils.sheet_to_json(worksheet, { header: 1, range: 0, defval: '' }).slice(0, 5);
+    const hasStudentColumn = (row) => (row || []).some(cell => NAME_OR_ROLL.has(normalize(cell)));
+    if (!top.length || hasStudentColumn(top[0])) return 0;
+    const found = top.findIndex(hasStudentColumn);
+    return found > 0 ? found : 0;
+}
+
+// The rows of one sheet, plus its column names (including columns that are empty in every row,
+// which sheet_to_json leaves out of the row objects)
+function readSheet(worksheet) {
+    const range = headerRowIndex(worksheet);
+    const rows = xlsx.utils.sheet_to_json(worksheet, { range });
+    const headerRow = xlsx.utils.sheet_to_json(worksheet, { header: 1, range })[0] || [];
+    return { rows, headers: headerRow.filter(h => h !== undefined && h !== null && String(h).trim() !== '').map(String) };
+}
+
 // Reads the sheet called `sheetName` if the file has one (NSF templates keep the data on
-// "Student Data" / "Answer Key" with instructions on another sheet), otherwise the first sheet.
+// "Student Data" / "Answer Key" with instructions on another sheet). Otherwise, a file with one
+// sheet per grade ("Grade 6", "Grade 7" ...) is read as one list: each row remembers that
+// sheet's grade (__grade__) and, with several sheets, its name (__sheet__, for error messages).
+// Otherwise the first sheet.
 function parseExcelFile(filePath, sheetName = 'student data') {
+    let workbook;
     try {
-        const workbook = xlsx.readFile(filePath);
-        const dataSheet = workbook.SheetNames.find(n => n.trim().toLowerCase() === sheetName)
-            || workbook.SheetNames[0];
-        const worksheet = workbook.Sheets[dataSheet];
-        const rows = xlsx.utils.sheet_to_json(worksheet);
-        // Column names from row 1, including columns that are empty in every row (which
-        // sheet_to_json leaves out of the row objects)
-        const headerRow = xlsx.utils.sheet_to_json(worksheet, { header: 1, range: 0 })[0] || [];
-        Object.defineProperty(rows, 'headers', { value: headerRow.filter(h => h !== undefined && h !== null && String(h).trim() !== '').map(String) });
-        return rows;
+        workbook = xlsx.readFile(filePath);
     } catch {
         throw new HttpError(400, 'Could not read the Excel file');
     }
+    const named = workbook.SheetNames.find(n => n.trim().toLowerCase() === sheetName);
+    const gradeSheets = named ? [] : workbook.SheetNames
+        .map(name => ({ name: name.trim(), grade: sheetGrade(name), worksheet: workbook.Sheets[name] }))
+        .filter(s => s.grade);
+    if (gradeSheets.length) {
+        const seen = new Map();
+        for (const s of gradeSheets) {
+            if (seen.has(s.grade)) throw new HttpError(400, 'The file was not uploaded because it has problems. Please fix them and upload again.', [`The sheets "${seen.get(s.grade)}" and "${s.name}" are both for grade ${s.grade}. Put each grade on one sheet.`]);
+            seen.set(s.grade, s.name);
+        }
+        const rows = [];
+        const sheets = [];
+        for (const s of gradeSheets) {
+            const sheet = readSheet(s.worksheet);
+            for (const row of sheet.rows) {
+                // Row numbers name the sheet only when there is more than one
+                if (gradeSheets.length > 1) Object.defineProperty(row, '__sheet__', { value: s.name });
+                Object.defineProperty(row, '__grade__', { value: s.grade });
+                rows.push(row);
+            }
+            sheets.push({ name: s.name, grade: s.grade, headers: sheet.headers });
+        }
+        Object.defineProperty(rows, 'headers', { value: [...new Set(sheets.flatMap(s => s.headers))] });
+        Object.defineProperty(rows, 'sheets', { value: sheets });
+        return rows;
+    }
+    const { rows, headers } = readSheet(workbook.Sheets[named || workbook.SheetNames[0]]);
+    Object.defineProperty(rows, 'headers', { value: headers });
+    return rows;
 }
 
 function removeFile(filePath) {
@@ -132,6 +178,14 @@ function removeFile(filePath) {
 }
 
 const reportPath = (uploadId) => path.join(REPORTS_DIR, `report_${Number(uploadId)}.pdf`);
+// "How to read your report card": the explanations, emailed as a second PDF with the report
+const guidePath = (uploadId) => path.join(REPORTS_DIR, `guide_${Number(uploadId)}.pdf`);
+
+// Makes the report card and its guide
+async function makePdfs(uploadId) {
+    await generatePDF(uploadId, reportPath(uploadId), auth.issueRenderToken(uploadId));
+    await generatePDF(uploadId, guidePath(uploadId), auth.issueRenderToken(uploadId), { guide: true });
+}
 
 // ============================================
 // Helpers
@@ -188,17 +242,21 @@ async function loadAccessibleUpload(req, res, { allowRenderToken = false } = {})
 async function sendReportEmail(upload) {
     const uploadId = upload.upload_id;
     const pdfPath = reportPath(uploadId);
+    const guideFile = guidePath(uploadId);
     if (!fs.existsSync(pdfPath)) {
         await generatePDF(uploadId, pdfPath, auth.issueRenderToken(uploadId));
     }
+    if (!fs.existsSync(guideFile)) {
+        await generatePDF(uploadId, guideFile, auth.issueRenderToken(uploadId), { guide: true });
+    }
     const result = await mailer.reportEmail({
         to: upload.principal_email,
-        uploadId,
         schoolName: upload.school_name,
         testName: upload.key_name,
-        totalStudents: upload.total_students,
         pdfPath,
         pdfName: `Report_${safeFileName(upload.school_name || upload.school_id).replace(/\s+/g, "_")}_${uploadId}.pdf`,
+        guidePath: guideFile,
+        guideName: 'How_to_read_your_report_card.pdf',
         // Signed, expiring link to this one PDF (only included when the server is reachable from outside)
         downloadUrl: `${PUBLIC_BASE_URL}/generated-reports/report_${uploadId}.pdf?token=${auth.issueDownloadToken(uploadId)}`
     });
@@ -249,8 +307,9 @@ app.post('/api/auth/login', loginLimiter, handle(async (req, res) => {
 
 // Generated PDFs: a logged-in admin/own school, or the signed link from the principal's email
 app.get('/generated-reports/:filename', handle(async (req, res) => {
-    const match = /^report_(\d+)\.pdf$/.exec(req.params.filename);
-    const uploadId = match ? parseId(match[1]) : null;
+    const match = /^(report|guide)_(\d+)\.pdf$/.exec(req.params.filename);
+    const uploadId = match ? parseId(match[2]) : null;
+    const isGuide = !!match && match[1] === 'guide';
     if (!uploadId) return res.status(404).send('File not found');
 
     let allowed = auth.verifyUploadToken(req.query.token, auth.TOKEN.DOWNLOAD, uploadId);
@@ -260,9 +319,13 @@ app.get('/generated-reports/:filename', handle(async (req, res) => {
     }
     if (!allowed) return res.status(req.user ? 404 : 401).send(req.user ? 'File not found' : 'Link is invalid or has expired');
 
-    const filePath = reportPath(uploadId);
+    const filePath = isGuide ? guidePath(uploadId) : reportPath(uploadId);
+    // Reports made before the guide existed get their guide on first download
+    if (isGuide && !fs.existsSync(filePath) && fs.existsSync(reportPath(uploadId))) {
+        await generatePDF(uploadId, filePath, auth.issueRenderToken(uploadId), { guide: true });
+    }
     if (!fs.existsSync(filePath)) return res.status(404).send('File not found');
-    res.download(filePath, `Report_Card_${uploadId}.pdf`);
+    res.download(filePath, isGuide ? `How_to_read_report_card_${uploadId}.pdf` : `Report_Card_${uploadId}.pdf`);
 }));
 
 // Report data: admin/own school, or headless Chrome holding a render token for this upload
@@ -461,7 +524,9 @@ app.post('/api/upload', auth.requireRole('admin'), upload.single('file'), handle
             upload_id: uploadId,
             total_students: students.length,
             status: 'PENDING',
-            warnings
+            warnings,
+            // Signs that the data, not the students, explains the scores (see data-checks.js)
+            data_checks: key ? dataChecks({ students, questions: key.questions }) : []
         });
     } finally {
         // A failed upload leaves no file behind (the database part is a transaction)
@@ -481,7 +546,13 @@ app.get('/api/upload/:id', auth.requireAuth, handle(async (req, res) => {
     const upload = await loadAccessibleUpload(req, res);
     if (!upload) return;
     const students = await db.getStudentsByUpload(upload.upload_id);
-    res.json({ success: true, upload: publicUpload(upload), students });
+    // Admins also get the data checks for an answer-key upload, to read before approving
+    let checks;
+    if (req.user.role === 'admin' && upload.key_id) {
+        const key = await db.getAnswerKey(upload.key_id);
+        checks = key ? dataChecks({ students, questions: key.questions }) : [];
+    }
+    res.json({ success: true, upload: publicUpload(upload), students, ...(checks ? { data_checks: checks } : {}) });
 }));
 
 // ============================================
@@ -495,6 +566,8 @@ function publicKey(k, { withQuestions = false } = {}) {
         key_id: rest.key_id,
         name: rest.name,
         class_name: rest.class_name,
+        // Grades the key covers (from its Grade column); [] for a key without one
+        grades: keyGrades(questions),
         question_count: questions.length,
         subjects: subjectsOf(questions),
         uploaded_at: toIsoUtc(rest.uploaded_at),
@@ -585,6 +658,7 @@ async function deleteUploadAndFiles(uploadId) {
     await db.deleteUpload(uploadId); // students go with it (ON DELETE CASCADE)
     removeFile(upload.file_path);
     removeFile(reportPath(uploadId));
+    removeFile(guidePath(uploadId));
     return true;
 }
 
@@ -644,13 +718,33 @@ app.post('/api/approve-upload', auth.requireRole('admin'), handle(async (req, re
             return res.json({ success: true, message: 'Upload rejected', upload_id: uploadId, status });
         }
 
-        // Make the PDF first, so a failure leaves the upload PENDING and it can be retried
-        const pdfPath = reportPath(uploadId);
-        await generatePDF(uploadId, pdfPath, auth.issueRenderToken(uploadId));
+        // An upload whose data checks found warnings (e.g. answers in the wrong column, a key that
+        // looks wrong) is only approved when the admin confirms it, and the confirmation is recorded
+        let reviewNotes = notes;
+        if (upload.key_id) {
+            const key = await db.getAnswerKey(upload.key_id);
+            const warnings = key ? dataChecks({ students: await db.getStudentsByUpload(uploadId), questions: key.questions }).filter(c => c.level === 'warning') : [];
+            if (warnings.length && req.body.accept_data_warnings !== true) {
+                return res.status(409).json({
+                    error: 'This upload has data warnings. Check them before approving, or confirm that the data is right.',
+                    code: 'DATA_WARNINGS',
+                    details: warnings.map(w => w.title)
+                });
+            }
+            if (warnings.length) {
+                const accepted = `Approved despite data warnings: ${warnings.map(w => w.title).join('; ')}`;
+                reviewNotes = (notes ? `${notes}. ${accepted}` : accepted).slice(0, MAX_NOTES_LENGTH);
+            }
+        }
 
-        const changed = await db.transitionUploadStatus(uploadId, 'PENDING', 'APPROVED', req.user.username, notes || null);
+        // Make the PDFs first, so a failure leaves the upload PENDING and it can be retried
+        const pdfPath = reportPath(uploadId);
+        await makePdfs(uploadId);
+
+        const changed = await db.transitionUploadStatus(uploadId, 'PENDING', 'APPROVED', req.user.username, reviewNotes || null);
         if (!changed) {
             removeFile(pdfPath);
+            removeFile(guidePath(uploadId));
             return res.status(409).json({ error: 'Upload status changed while processing' });
         }
 
@@ -677,7 +771,7 @@ app.post('/api/upload/:id/preview', auth.requireRole('admin'), handle(async (req
         if (upload.status !== 'PENDING') {
             return res.status(409).json({ error: 'This report has already been made; download it with "PDF".' });
         }
-        await generatePDF(uploadId, reportPath(uploadId), auth.issueRenderToken(uploadId));
+        await makePdfs(uploadId);
         res.json({ success: true, upload_id: uploadId });
     });
 }));

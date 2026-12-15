@@ -1,8 +1,10 @@
 // The Excel templates NSF hands out:
 //   answerKeyTemplate()     - for NSF admins: one row per question with its correct answer
 //   answerSheetTemplate(k)  - for entering students' answers: one row per student, one column per question of test k
+// A test for several grades has one sheet per grade ("Grade 6", "Grade 7" ...) in both files.
 const { buildWorkbook, colName } = require('./xlsx-writer');
 const { answerOptions, subjectsOf } = require('./answer-key');
+const { keyGrades, questionsFor, listGrades } = require('./grades');
 
 const NSF_GREEN = '31735F';
 const STUDENT_ROWS = 500;
@@ -81,51 +83,59 @@ const textRows = (lines) => lines.map(([text, style]) => ({ cells: [null, text ?
 
 // ---------- Answer key template (admins) ----------
 
+// Grades NSF tests together; each has its own sheet in the key and in the answer sheet
+const TEMPLATE_GRADES = ['6', '7', '8'];
+
 function answerKeyTemplate() {
+    // Every grade sheet starts from the Grade 7 sample questions; NSF replaces them with each grade's paper
     const rows = [{
         height: 32,
-        cells: ['Question ID', 'Subject', 'Skill / question', 'Correct answer', 'Marks'].map(v => ({ v, s: 'head' }))
+        cells: ['Question ID', 'Subject', 'Learning outcome', 'Correct answer', 'Marks'].map(v => ({ v, s: 'head' }))
     }];
     for (const [code, subject, skill] of SAMPLE_QUESTIONS) {
         rows.push({ cells: [{ v: code, s: 'cellCenter' }, { v: subject, s: 'cell' }, { v: skill, s: 'cell' }, { v: '', s: 'answer' }, { v: 1, s: 'cellCenter' }] });
     }
     const last = SAMPLE_QUESTIONS.length + 1;
+    const gradeSheet = (grade) => ({
+        name: `Grade ${grade}`,
+        freeze: 'A2',
+        columns: [13, 14, 70, 15, 9],
+        rows,
+        validations: [
+            {
+                sqref: `D2:D${last + 600}`, type: 'list', list: ['A', 'B', 'C', 'D', 'E'], warningOnly: true,
+                errorTitle: 'Option letter', error: 'Use A, B, C, D or E. For more than one accepted answer write e.g. B/C and click Yes.'
+            },
+            { sqref: `E2:E${last + 600}`, type: 'whole', min: 1, max: 100, errorTitle: 'Marks', error: 'Marks must be a whole number from 1 to 100.' }
+        ]
+    });
 
     const howTo = textRows([
         ['NSF answer key: how to fill in this file', 'title'],
         [''],
-        ['One row per question on the "Answer Key" sheet: 60 questions, 20 each for Math, Science and English.'],
-        ['The Grade 7 questions are filled in as a starting point (skills for questions 16-20 are left for you to write).'],
-        ['Change the rows to match your test.'],
+        ['Grades 6, 7 and 8 each sit their own paper, so each grade has its own sheet: "Grade 6", "Grade 7" and "Grade 8".'],
+        ['One row per question: 60 questions per grade, 20 each for Math, Science and English.'],
+        ['Every sheet starts with the Grade 7 sample questions (learning outcomes for questions 16-20 are left for you to write).'],
+        ['Replace them with each grade\'s own questions. For a test taken by fewer grades, delete the sheets you do not need.', 'bold'],
+        ['The sheet name gives the grade, so keep the names as "Grade 6", "Grade 7" and so on.'],
         [''],
-        ['Question ID: a short code such as M1 or S12. It becomes the column heading in the answer sheet.', 'text'],
+        ['Question ID: a short code such as M1 or S12. It becomes the column heading in the answer sheet. Each grade can use the same IDs.'],
         ['Subject: Math, Science, English, Telugu... Questions with the same subject are added up into "<Subject> %".'],
-        ['Skill / question: what the question tests. The report card names the skill, so describe it in a few words.'],
+        ['Learning outcome: what the question tests, in a few words ("Division of decimal numbers"). Questions testing the same'],
+        ['    outcome should have exactly the same text. The report card lists the outcomes to work on, for the school and for each student.'],
         ['Correct answer: the option letter, A to E. If more than one answer is accepted, write them as B/C.'],
         ['Marks: marks for a correct answer (1 if empty).'],
         [''],
-        ['Then upload this file on the "Answer keys" page, with a name for the test (for example "Grade 7 baseline 2026").', 'bold'],
-        ['Then download the answer sheet for the test, enter each student\'s chosen options and upload it for the school.'],
-        ['The system marks every answer against this key.']
+        ['Then upload this file on the "Answer keys" page, with a name for the test (for example "Baseline 2026").', 'bold'],
+        ['Then download the answer sheet for the test: it has the same grade sheets. Enter each student\'s chosen options on'],
+        ['the sheet of their grade and upload it for the school. The system marks every answer against this key.']
     ]);
 
     return buildWorkbook({
         title: 'NSF answer key template',
         styles: baseStyles,
         sheets: [
-            {
-                name: 'Answer Key',
-                freeze: 'A2',
-                columns: [13, 14, 70, 15, 9],
-                rows,
-                validations: [
-                    {
-                        sqref: `D2:D${last + 200}`, type: 'list', list: ['A', 'B', 'C', 'D', 'E'], warningOnly: true,
-                        errorTitle: 'Option letter', error: 'Use A, B, C, D or E. For more than one accepted answer write e.g. B/C and click Yes.'
-                    },
-                    { sqref: `E2:E${last + 200}`, type: 'whole', min: 1, max: 100, errorTitle: 'Marks', error: 'Marks must be a whole number from 1 to 100.' }
-                ]
-            },
+            ...TEMPLATE_GRADES.map(gradeSheet),
             { name: 'How to fill', tabColor: NSF_GREEN, showGridLines: false, columns: [3, 110], rows: howTo }
         ]
     });
@@ -134,55 +144,72 @@ function answerKeyTemplate() {
 // ---------- Answer sheet template, built from one answer key ----------
 
 function answerSheetTemplate(key) {
-    const questions = key.questions;
-    const subjects = subjectsOf(questions);
-    const options = answerOptions(questions);
+    // A key with grades gets one sheet per grade, each with that grade's questions only
+    const grades = keyGrades(key.questions);
+    const groups = grades.length
+        ? grades.map(g => ({ name: `Grade ${g}`, grade: g, questions: questionsFor(key.questions, g) }))
+        : [{ name: 'Student Data', grade: null, questions: key.questions }];
+    const several = groups.length > 1;
+    const subjects = subjectsOf(key.questions);
+    const options = answerOptions(key.questions);
     const styles = { ...baseStyles };
     subjects.forEach((s, i) => {
         const tint = SUBJECT_TINTS[i % SUBJECT_TINTS.length];
         styles[`q${i}`] = { bold: true, fill: tint, border: 'B9BFB5', align: 'center', valign: 'center' };
-        styles[`skill${i}`] = { italic: true, size: 9, color: '3F4743', fill: tint, border: 'D9DDD5', wrap: true, valign: 'top' };
     });
     styles.idHead = { bold: true, color: 'FFFFFF', fill: NSF_GREEN, border: '24594A', align: 'center', valign: 'center' };
-    styles.marker = { italic: true, size: 9, color: '66706A', fill: 'F4F5F2', border: 'D9DDD5', valign: 'top' };
     styles.optionCell = { align: 'center', border: 'E3E6E0' };
     styles.idCell = { border: 'E3E6E0' };
-
     const subjectIndex = new Map(subjects.map((s, i) => [s, i]));
-    const header = { height: 22, cells: [{ v: 'ROLL NO', s: 'idHead' }, { v: 'NAME', s: 'idHead' }, { v: 'CLASS', s: 'idHead' }] };
-    const skills = { height: 96, cells: [{ v: 'Skill', s: 'marker' }, { v: 'What each question tests. Leave this row as it is.', s: 'marker' }, { v: '', s: 'marker' }] };
-    for (const q of questions) {
-        const i = subjectIndex.get(q.subject);
-        header.cells.push({ v: q.code, s: `q${i}` });
-        skills.cells.push({ v: `${q.subject}: ${q.skill || q.code}`, s: `skill${i}` });
-    }
-    const rows = [header, skills];
-    const blankRow = { cells: [{ v: '', s: 'idCell' }, { v: '', s: 'idCell' }, { v: '', s: 'idCell' }, ...questions.map(() => ({ v: '', s: 'optionCell' }))] };
-    for (let r = 0; r < STUDENT_ROWS; r++) rows.push(blankRow);
-
-    const lastCol = colName(2 + questions.length);
-    const lastRow = 2 + STUDENT_ROWS;
     const optionText = `${options.slice(0, -1).join(', ')} or ${options[options.length - 1]}`;
-    const subjectSummary = subjects.map(s => `${s} (${questions.filter(q => q.subject === s).length})`).join(', ');
+
+    // Row 1 holds the question codes and students start on row 2. The learning outcomes stay in
+    // the answer key (the report takes them from there), so the sheet has no row for them.
+    const studentSheet = ({ name, questions }) => {
+        const header = { height: 22, cells: [{ v: 'ROLL NO', s: 'idHead' }, { v: 'NAME', s: 'idHead' }, { v: 'CLASS', s: 'idHead' }] };
+        for (const q of questions) header.cells.push({ v: q.code, s: `q${subjectIndex.get(q.subject)}` });
+        const rows = [header];
+        const blankRow = { cells: [{ v: '', s: 'idCell' }, { v: '', s: 'idCell' }, { v: '', s: 'idCell' }, ...questions.map(() => ({ v: '', s: 'optionCell' }))] };
+        for (let r = 0; r < STUDENT_ROWS; r++) rows.push(blankRow);
+        return {
+            name,
+            freeze: 'D2',
+            landscape: true,
+            columns: [10, 26, 9, ...questions.map(() => 12)],
+            rows,
+            validations: [{
+                sqref: `D2:${colName(2 + questions.length)}${1 + STUDENT_ROWS}`, type: 'list', list: options,
+                errorTitle: 'Choose an option', error: `Choose ${optionText}, or leave the cell empty if the student did not answer.`
+            }]
+        };
+    };
+
+    const perGroup = groups.map(g => `${g.grade ? `Grade ${g.grade}: ` : ''}${g.questions.length} questions (${subjectsOf(g.questions).map(s => `${s} ${g.questions.filter(q => q.subject === s).length}`).join(', ')})`);
+    const sheetNames = groups.map(g => `"${g.name}"`);
+    const sheetText = several ? `the sheet of their grade (${sheetNames.slice(0, -1).join(', ')} or ${sheetNames[sheetNames.length - 1]})` : `the ${sheetNames[0]} sheet`;
+    const exampleClass = grades.length ? `${grades[grades.length > 1 ? 1 : 0]}-A` : (key.class_name ? `${key.class_name}-A` : '7-A');
 
     const howTo = textRows([
         [`NSF answer sheet: ${key.name}`, 'title'],
-        [`${key.class_name ? `Class ${key.class_name}. ` : ''}${questions.length} questions: ${subjectSummary}.`, 'muted'],
+        [several ? `Grades ${listGrades(grades)}, each with its own sheet and questions.` : (grades.length ? `Grade ${grades[0]}.` : (key.class_name ? `Class ${key.class_name}.` : '')), 'muted'],
+        ...perGroup.map(line => [line, 'muted']),
         [''],
-        ['Enter the students on the "Student Data" sheet, starting at row 3. One student per row.'],
+        [`Enter each student on ${sheetText}, starting at row 2. One student per row.`],
         [''],
         ['1. ROLL NO: the student\'s roll number. Each roll number can appear only once in a class.'],
         ['2. NAME: the student\'s full name.'],
-        ['3. CLASS: the class, for example 7. If the school has more than one section, include it, for example 7-A.'],
+        [grades.length
+            ? `3. CLASS: the section, for example ${exampleClass}. You can leave it empty: the sheet already tells the grade.`
+            : '3. CLASS: the class, for example 7. If the school has more than one section, include it, for example 7-A.'],
         [`4. Under each question code, choose the option the student marked: ${optionText} (there is a dropdown in each cell).`],
         ['    Leave the cell empty if the student did not answer that question. Do not mark answers right or wrong: the system does that.'],
         [''],
         ['Please do not:', 'bold'],
-        ['- change, move or delete the question codes in row 1 or the skills in row 2;'],
+        ['- change, move or delete the question codes in row 1;'],
         ['- add totals, notes, merged cells or a second header row;'],
-        ['- put students on another sheet. Only the "Student Data" sheet is read.'],
+        [several ? '- rename the grade sheets, or put a student on the sheet of another grade.' : `- put students on another sheet. Only the ${sheetNames[0]} sheet is read.`],
         [''],
-        [`Room for ${STUDENT_ROWS} students; for more, simply keep typing below. Up to 5,000 students and 10 MB per file.`],
+        [`Room for ${STUDENT_ROWS} students per sheet; for more, simply keep typing below. Up to 5,000 students and 10 MB per file.`],
         [''],
         ['If a student was absent, leave all of their answers empty: they are counted as absent, not as 0.'],
         [''],
@@ -192,26 +219,16 @@ function answerSheetTemplate(key) {
         [''],
         ['Example (do not copy these students into your file)', 'bold']
     ]);
-    const exampleCodes = questions.slice(0, 4).map(q => q.code);
+    const exampleCodes = groups[0].questions.slice(0, 4).map(q => q.code);
     howTo.push({ cells: [null, ...['ROLL NO', 'NAME', 'CLASS', ...exampleCodes].map(v => ({ v, s: 'exampleHead' }))] });
-    howTo.push({ cells: [null, { v: 1, s: 'exampleCell' }, { v: 'Anitha K', s: 'exampleCell' }, { v: '7-A', s: 'exampleCell' }, ...exampleCodes.map((_, i) => ({ v: options[i % options.length], s: 'exampleCell' }))] });
-    howTo.push({ cells: [null, { v: 2, s: 'exampleCell' }, { v: 'Ravi Teja', s: 'exampleCell' }, { v: '7-A', s: 'exampleCell' }, ...exampleCodes.map((_, i) => ({ v: i === 1 ? '' : options[(i + 2) % options.length], s: 'exampleCell' }))] });
+    howTo.push({ cells: [null, { v: 1, s: 'exampleCell' }, { v: 'Anitha K', s: 'exampleCell' }, { v: exampleClass, s: 'exampleCell' }, ...exampleCodes.map((_, i) => ({ v: options[i % options.length], s: 'exampleCell' }))] });
+    howTo.push({ cells: [null, { v: 2, s: 'exampleCell' }, { v: 'Ravi Teja', s: 'exampleCell' }, { v: exampleClass, s: 'exampleCell' }, ...exampleCodes.map((_, i) => ({ v: i === 1 ? '' : options[(i + 2) % options.length], s: 'exampleCell' }))] });
 
     return buildWorkbook({
         title: `NSF answer sheet - ${key.name}`,
         styles,
         sheets: [
-            {
-                name: 'Student Data',
-                freeze: 'D3',
-                landscape: true,
-                columns: [10, 26, 9, ...questions.map(() => 12)],
-                rows,
-                validations: [{
-                    sqref: `D3:${lastCol}${lastRow}`, type: 'list', list: options,
-                    errorTitle: 'Choose an option', error: `Choose ${optionText}, or leave the cell empty if the student did not answer.`
-                }]
-            },
+            ...groups.map(studentSheet),
             { name: 'How to fill', tabColor: NSF_GREEN, showGridLines: false, columns: [3, 12, 22, 10, 10, 10, 10, 10], rows: howTo }
         ]
     });
